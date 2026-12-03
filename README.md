@@ -290,6 +290,9 @@ replaces the task. A task registered by an earlier version stays in Task Schedul
 enabled; put back as it was if any step fails). The Python claude-keep-awake's old task, `\claude-keep-awake watch`,
 ran Python rather than one of these programs, so it's removed from the root whoever's it looks. With
 `RIGHT_HAND_TASKS=off` in the environment every task change is refused (for a test run); `status` still reads.
+When Task Scheduler refuses an `autostart` change (or the task is another copy's), `autostart` prints the reason on
+one line, with "Run `autostart on` again in a minute." where retrying may help, and exits 1 (1.4.1); `install` and
+`uninstall` say what couldn't be done, carry on with the rest and exit 1, as before.
 
 **The programs are copied in a way that works while they're running.** Every open session runs the installed
 `ai-keep-awake-background.exe` on each tool call, and a running exe can't be overwritten. So `install` stops the
