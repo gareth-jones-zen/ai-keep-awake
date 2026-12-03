@@ -101,14 +101,15 @@ public sealed class FakeTask(string name, FakeTasks all) : ITask
     public string Name { get; } = name;
     public bool Exists { get; set; }
 
-    /// <summary>The calls ("enable", "disable", "stop", "start", "status") that throw, as a failing PowerShell would.</summary>
+    /// <summary>The calls ("enable", "disable", "stop", "start", "status") that throw, as the library does when
+    /// Task Scheduler refuses (TaskChangeException, worth a retry).</summary>
     public HashSet<string> FailOn { get; } = [];
 
     private void Call(string what)
     {
         all.Calls.Add($"{what} {Name}");
         if (FailOn.Contains(what))
-            throw new InvalidOperationException($"Couldn't {what} the task: PowerShell said no");
+            throw new TaskChangeException($"Couldn't {what} the task: PowerShell said no", retry: true);
     }
 
     public (string Exe, IReadOnlyList<string> Args, string? WorkingDir)? Enabled { get; private set; }
@@ -146,7 +147,7 @@ public sealed class FakeTask(string name, FakeTasks all) : ITask
     public IReadOnlyDictionary<string, string>? Status()
     {
         if (FailOn.Contains("status"))
-            throw new InvalidOperationException("Couldn't read the task: PowerShell said no");
+            throw new TaskChangeException("Couldn't read the task: PowerShell said no", retry: true);
         if (!Exists)
             return null;
         var info = new Dictionary<string, string> { ["state"] = "Running", ["last_run"] = "today", ["last_result"] = "running" };

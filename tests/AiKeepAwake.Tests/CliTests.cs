@@ -199,6 +199,17 @@ public class CliTests : Temp
     }
 
     [Fact]
+    public void A_refused_autostart_on_is_one_line_and_exit_1()
+    {
+        tasks[AutoStart.TaskName].FailOn.Add("enable");
+        Assert.Equal(1, Run("autostart", "on"));
+        Assert.Equal("", output.ToString());
+        Assert.Equal("Couldn't enable the task: PowerShell said no. Run `autostart on` again in a minute.",
+            error.ToString().ReplaceLineEndings("\n").TrimEnd('\n'));
+        Assert.Equal(["enable ai-keep-awake watch"], tasks.Calls);
+    }
+
+    [Fact]
     public void Task_errors_are_reported_not_thrown()
     {
         Run("install", "--settings", settings);
@@ -216,9 +227,9 @@ public class CliTests : Temp
         Assert.Contains("1 lease file(s) cleared.", output.ToString());
 
         Assert.Equal(1, Run("autostart", "off"));
-        Assert.Contains("couldn't be removed", error.ToString());
+        Assert.Contains("Couldn't disable the task: PowerShell said no. Run `autostart off` again in a minute.", error.ToString());
         Assert.Equal(1, Run("autostart", "status"));
-        Assert.Contains("couldn't be read", error.ToString());
+        Assert.Contains("Couldn't read the task: PowerShell said no. Run `autostart status` again in a minute.", error.ToString());
 
         Assert.Equal(0, Run("status"));
         Assert.Contains("task 'ai-keep-awake watch' couldn't be read (Couldn't read the task: PowerShell said no)", output.ToString());

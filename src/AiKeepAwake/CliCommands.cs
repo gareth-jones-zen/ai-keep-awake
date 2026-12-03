@@ -623,6 +623,11 @@ public static partial class Cli
             {
                 command = task.Enable(exe, args, Path.GetDirectoryName(config.Path));
             }
+            catch (WinBackground.TaskChangeException error)
+            {
+                // Task Scheduler refused, or another copy owns the task: the reason on one line, with a retry hint.
+                return WinBackground.TaskChangeException.Report(error, host.Err, "autostart on");
+            }
             catch (Exception error) when (IsTaskError(error))
             {
                 Print(host.Err, $"The watcher's task couldn't be registered: {error.Message}");
@@ -644,6 +649,10 @@ public static partial class Cli
             {
                 removed = task.Disable();
             }
+            catch (WinBackground.TaskChangeException error)
+            {
+                return WinBackground.TaskChangeException.Report(error, host.Err, "autostart off");
+            }
             catch (Exception error) when (IsTaskError(error))
             {
                 Print(host.Err, $"The watcher's task couldn't be removed: {error.Message}");
@@ -662,6 +671,10 @@ public static partial class Cli
             try
             {
                 info = task.Status();
+            }
+            catch (WinBackground.TaskChangeException error)
+            {
+                return WinBackground.TaskChangeException.Report(error, host.Err, "autostart status");
             }
             catch (Exception error) when (IsTaskError(error))
             {
