@@ -280,7 +280,8 @@ public sealed class Watcher
 
     /// <summary>The watcher loop. 3 if another watcher is already running.</summary>
     public static int Run(Config config, Action<string> log, Action<string, IReadOnlyList<string>> notify,
-        ISystem? system = null, Action<double>? sleep = null, int? steps = null, Func<double>? clock = null)
+        ISystem? system = null, Action<double>? sleep = null, int? steps = null, Func<double>? clock = null,
+        Settling? settling = null)
     {
         var now = clock ?? Hook.Now;
         using var instance = Locks.SingleInstance(LockName(config));
@@ -310,10 +311,14 @@ public sealed class Watcher
                 }
                 catch (Exception error)   // keep watching; say so if it keeps failing
                 {
-                    failures++;
-                    var text = $"{error.GetType().Name}: {error.Message}";
+                    var text = FailureText.Line(error);
                     log($"error: {text}");
-                    if (failures == 3)
+                    // Just after a wake or logon, a failure that passes by itself (a file held open) isn't counted: the
+                    // next checks decide (background-tools-lib's Settle.Hold, within settle_minutes).
+                    if (!Settle.Hold(error, log, new SettleOptions
+                        {
+                            What = "check", Window = TimeSpan.FromMinutes(config.SettleMinutes), Settling = settling,
+                        }) && ++failures == 3)
                         notify("ai-keep-awake is failing", [text.Length > 300 ? text[..300] : text, $"Log: {config.LogFile}"]);
                 }
                 if (steps is not null)

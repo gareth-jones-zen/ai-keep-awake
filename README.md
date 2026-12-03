@@ -94,8 +94,10 @@ Claude Code's process id, and the watcher ignores a lease whose process has gone
 used the keyboard or mouse in the last 3 hours. It runs at logon (the Task Scheduler task
 `ai-keep-awake watch`), one copy at a time, and checks every 15 seconds. The task restarts it if it crashes,
 and never stops it for time. If the 3-hour cap lets the laptop sleep while sessions are still working, it
-says so once, in a notification; it also notifies if a check fails three times in a row. Otherwise it's
-silent. The log is `%LOCALAPPDATA%\ai-keep-awake\ai-keep-awake.log`, with `started`, `holding`, `released`,
+says so once, in a notification; it also notifies if a check fails three times in a row. In the first
+`settle_minutes` (default 5) after the laptop wakes or you log on, a check that fails for a reason that passes by
+itself (a file held open by antivirus or OneDrive) is logged as "settle: held, not notified" and not counted
+(background-tools-lib's `Settle.Hold`), so waking can't raise a false alarm. Otherwise it's silent. The log is `%LOCALAPPDATA%\ai-keep-awake\ai-keep-awake.log`, with `started`, `holding`, `released`,
 `locked` and an hourly `alive`.
 
 **Windows still decides the rest.** Closing the lid, pressing the power button or choosing Sleep still
@@ -268,7 +270,7 @@ no lease.
 
 | What | Where | Removed by `uninstall` |
 |---|---|---|
-| The watcher at logon | The Task Scheduler task `ai-keep-awake watch` | Yes |
+| The watcher at logon | The Task Scheduler task `ai-keep-awake watch`, in the folder `\right-hand\<username>\` (below) | Yes |
 | The tray at logon | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, `ai-keep-awake` (Task Manager > Startup apps lists it) | Yes |
 | The Start menu's ai-keep-awake (opens the tray's window), with an AppUserModelID so its notifications are its own | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\ai-keep-awake.lnk` | Yes |
 | Settings > Apps: name, version, size, icon, and Uninstall | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\ai-keep-awake` | Yes |
@@ -277,6 +279,17 @@ no lease.
 If Settings > Apps already lists a copy in another folder that's still there, an install elsewhere leaves the Start
 menu and Settings > Apps entries alone; `start_menu = false` in the settings leaves them out altogether (a test
 copy, say).
+
+**The task's folder, and whose it is (1.4.0).** The task lives in Task Scheduler's `\right-hand\<username>\`
+(`RIGHT_HAND_TASK_FOLDER` overrides it), and `install`, `uninstall`, `autostart` and the tray change it only if it
+runs the background program in this install's folder (`install_dir`), or one that no longer exists: another copy's
+task (a test copy, a dev build) is left alone, with a message naming its program. The install folder is the owner,
+not the folder `install` runs from, so an upgrade run from wherever the new release was unzipped still stops and
+replaces the task. A task registered by an earlier version stays in Task Scheduler's root and keeps working; the next
+`install` or `autostart on` moves it (registered disabled in the folder, the old one stopped and removed, then
+enabled; put back as it was if any step fails). The Python claude-keep-awake's old task, `\claude-keep-awake watch`,
+ran Python rather than one of these programs, so it's removed from the root whoever's it looks. With
+`RIGHT_HAND_TASKS=off` in the environment every task change is refused (for a test run); `status` still reads.
 
 **The programs are copied in a way that works while they're running.** Every open session runs the installed
 `ai-keep-awake-background.exe` on each tool call, and a running exe can't be overwritten. So `install` stops the
@@ -313,6 +326,7 @@ state_file = "%LOCALAPPDATA%/ai-keep-awake/state.json"
 claude_settings = "~/.claude/settings.json"
 install_dir = "%LOCALAPPDATA%/Programs/ai-keep-awake"
 start_menu = true                       # install adds it to the Start menu and Settings > Apps
+settle_minutes = 5                      # after a wake or logon, a passing failure isn't counted for this long; 0: off
 ```
 
 Paths may use `~` and `%VARIABLES%`; a relative path is relative to the settings file. An unknown setting is

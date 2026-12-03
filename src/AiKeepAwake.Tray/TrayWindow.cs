@@ -604,7 +604,7 @@ internal static unsafe partial class TrayWindow
     {
         Worker("Starting the watcher", () =>
         {
-            if (taskRegistered && AutoStart.Create(AutoStart.TaskName).Start())
+            if (taskRegistered && AutoStart.Create(AutoStart.TaskName, config.InstallDir).Start())
                 return null;
             var background = Path.Combine(config.InstallDir, Install.BackgroundExe);
             if (!File.Exists(background))
@@ -657,7 +657,7 @@ internal static unsafe partial class TrayWindow
         {
             try
             {
-                var info = AutoStart.Create(AutoStart.TaskName).Status();
+                var info = AutoStart.Create(AutoStart.TaskName, config.InstallDir).Status();
                 taskRegistered = info is not null;
                 var run = new WindowsDesktop().RunEntry();
                 atLogon = taskRegistered && run is not null && run.Contains(Tray.Exe(config), StringComparison.OrdinalIgnoreCase)

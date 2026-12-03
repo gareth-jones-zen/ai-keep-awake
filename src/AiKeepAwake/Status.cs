@@ -32,7 +32,7 @@ public static partial class Cli
         string? unread = null;
         try
         {
-            task = host.Tasks(AutoStart.TaskName).Status();
+            task = host.Tasks(AutoStart.TaskName, config.InstallDir).Status();
         }
         catch (Exception error) when (IsTaskError(error))
         {

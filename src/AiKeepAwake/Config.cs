@@ -54,7 +54,7 @@ public sealed class Config
     private static readonly string[] Known =
     [
         "reason", "lease_minutes", "background_lease_minutes", "unattended_hours", "mains_only", "lock", "check_seconds",
-        "check_pid", "leases_dir", "log_file", "state_file", "claude_settings", "install_dir", "start_menu",
+        "check_pid", "leases_dir", "log_file", "state_file", "claude_settings", "install_dir", "start_menu", "settle_minutes",
     ];
 
     /// <summary>The settings with every default, for a settings file at path (which needn't exist).</summary>
@@ -95,6 +95,10 @@ public sealed class Config
     public string StateFile { get; set; }
     public string ClaudeSettings { get; set; }
     public string InstallDir { get; set; }
+
+    /// <summary>settle_minutes: how long after a wake or logon the watcher doesn't count a failure that passes by itself
+    /// (a file held open) towards "ai-keep-awake is failing"; 0 turns it off. Default 5.</summary>
+    public int SettleMinutes { get; set; } = WinBackground.Settling.DefaultMinutes;
 
     public int LeaseSeconds => (int)(LeaseMinutes * 60);
     public int BackgroundLeaseSeconds => (int)(BackgroundLeaseMinutes * 60);
@@ -168,6 +172,10 @@ public sealed class Config
                     break;
                 case "start_menu":
                     config.StartMenu = value as bool? ?? throw new ConfigError($"{full}: start_menu must be true or false.");
+                    break;
+                case "settle_minutes":
+                    config.SettleMinutes = value is long settle and >= 0 and <= 60 ? (int)settle
+                        : throw new ConfigError($"{full}: settle_minutes must be a whole number of minutes from 0 to 60 (0 turns it off).");
                     break;
                 case "lock":
                     config.Lock = value;

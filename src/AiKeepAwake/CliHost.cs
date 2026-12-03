@@ -13,7 +13,8 @@ public sealed class CliHost
     public TextWriter? LogEcho { get; init; }
 
     public Func<string, string?> Env { get; init; } = Config.Environment;
-    public Func<string, ITask> Tasks { get; init; } = AutoStart.Create;
+    /// <summary>A task by name, as the install in the given folder's (AutoStart.Create).</summary>
+    public Func<string, string, ITask> Tasks { get; init; } = AutoStart.Create;
     public Func<ISystem> System { get; init; } = () => new WindowsSystem();
     public Action<string, IReadOnlyList<string>> Notify { get; init; } = Toast.Notify;
 

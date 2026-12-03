@@ -33,7 +33,7 @@ public class CliControlTests : Temp
             Out = output,
             Err = error,
             Env = Env,
-            Tasks = name => tasks[name],
+            Tasks = (name, _) => tasks[name],
             System = () => new FakeSystem(),
             Notify = (_, _) => { },
             ProgramDir = dist,

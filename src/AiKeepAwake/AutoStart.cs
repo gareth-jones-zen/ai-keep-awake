@@ -16,8 +16,20 @@ public static class AutoStart
 
     private static readonly Dictionary<string, string> Results = new() { ["3"] = "another watcher was already running" };
 
-    public static ITask Create(string name) =>
-        new ScheduledTask(name, $"Keeps the laptop awake while Claude Code is working ({name}).", Results);
+    /// <summary>The task called <paramref name="name"/>, seen as the install in <paramref name="installDir"/>'s.
+    /// <para>Since background-tools-lib v0.7 the task lives in <c>\right-hand\&lt;username&gt;\</c> and a copy changes
+    /// only a task whose exe is in its own folder (or has gone). The task runs the <i>installed</i> background program,
+    /// and an install or upgrade is run from wherever the release was unzipped, so the owner is the install folder,
+    /// not the running program's: otherwise an upgrade couldn't stop or replace the task it manages.</para>
+    /// <para>The Python claude-keep-awake's task ran another program (Python) from the root folder, so it's looked for
+    /// there by its full path and removed whoever's it looks (AnyOwner): it's only ever removed, never registered.</para></summary>
+    public static ITask Create(string name, string installDir) =>
+        new ScheduledTask(name == OldTaskName ? TaskFolder.Root + OldTaskName : name,
+            $"Keeps the laptop awake while Claude Code is working ({name}).", Results)
+        {
+            OwnerDirectory = installDir,
+            AnyOwner = name == OldTaskName,
+        };
 
     public static (string Exe, List<string> Args) Command(string exe, string configPath) =>
         (exe, ["--config", PyPath.Resolve(configPath), "watch"]);

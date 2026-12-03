@@ -35,7 +35,7 @@ public class CliTests : Temp
             Out = output,
             Err = error,
             Env = Env,
-            Tasks = name => tasks[name],
+            Tasks = (name, _) => tasks[name],
             System = () => new FakeSystem(),
             Notify = (_, _) => { },
             ProgramDir = programDir ?? dist,
@@ -297,7 +297,7 @@ public class CliTests : Temp
     public void Config_creates_the_default_file_once()
     {
         (output, error) = (new StringWriter(), new StringWriter());
-        var host = new CliHost { Out = output, Err = error, Env = Env, Tasks = name => tasks[name], Desktop = desktop };
+        var host = new CliHost { Out = output, Err = error, Env = Env, Tasks = (name, _) => tasks[name], Desktop = desktop };
         Assert.Equal(0, Cli.Run(["config"], host));
         var path = Path.Combine(Folder, "Roaming", "ai-keep-awake", "config.toml");
         Assert.Equal(path + Environment.NewLine, output.ToString());

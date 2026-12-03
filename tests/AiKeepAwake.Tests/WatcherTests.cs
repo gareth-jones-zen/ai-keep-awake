@@ -218,6 +218,43 @@ public class LoopTests : Temp
         return config;
     }
 
+    private sealed class Woke(DateTime? utc) : WinBackground.IWakeSource
+    {
+        public DateTime? LastWakeUtc() => utc;
+        public DateTime? LogonUtc() => null;
+    }
+
+    [Theory]
+    [InlineData(null, 5, true)]   // no wake: the third failure in a row notifies, as before
+    [InlineData(60, 5, false)]    // a minute after a wake: a file held open isn't counted
+    [InlineData(60, 0, true)]     // settle_minutes = 0: counted
+    public void A_failing_check_just_after_a_wake_is_held_not_counted(int? wokeSecondsAgo, int settleMinutes, bool notifies)
+    {
+        var config = LoopConfig("c.toml", 0.01);
+        config.SettleMinutes = settleMinutes;
+        var system = new FakeSystem { IdleFunc = () => throw new UnauthorizedAccessException("Access to the path is denied.") };
+        var logged = new List<string>();
+        var notified = new List<string>();
+        Directory.CreateDirectory(LeasesDir);
+        File.WriteAllText(Path.Combine(LeasesDir, "s.json"), "{\"until\": 9000000000000.0, \"pid\": null}");
+        var woke = wokeSecondsAgo is { } s ? DateTime.UtcNow.AddSeconds(-s) : (DateTime?)null;
+        Watcher.Run(config, logged.Add, (title, _) => notified.Add(title), system, sleep: _ => { }, steps: 4,
+            settling: new WinBackground.Settling(new Woke(woke), cacheFor: TimeSpan.Zero));
+        Assert.Equal(4, logged.Count(l => l.StartsWith("error: UnauthorizedAccessException", StringComparison.Ordinal)));
+        Assert.Equal(notifies ? ["ai-keep-awake is failing"] : [], notified);
+        Assert.Equal(notifies ? 0 : 4, logged.Count(l => l.StartsWith("settle: held, not notified: check failed", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void Settle_minutes_is_a_setting()
+    {
+        var path = Path.Combine(Folder, "settle.toml");
+        File.WriteAllText(path, "settle_minutes = 0\n");
+        Assert.Equal(0, Config.Load(path).SettleMinutes);
+        File.WriteAllText(path, "settle_minutes = 61\n");
+        Assert.Contains("settle_minutes must be a whole number", Assert.Throws<ConfigError>(() => Config.Load(path)).Message);
+    }
+
     [Fact]
     public void Run_steps_then_releases_and_refuses_a_second_watcher()
     {

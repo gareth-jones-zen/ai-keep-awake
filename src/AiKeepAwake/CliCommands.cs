@@ -57,7 +57,7 @@ public static partial class Cli
                 Print(host.Out, $"\nWould register the Task Scheduler task '{AutoStart.TaskName}' (at every logon, kept running, and "
                                 + $"started now):\n  {exe} {WinBackground.Shell.ListToCommandLine(taskArgs)}");
                 Print(host.Out, $"Would start the tray icon at every logon (HKCU\\{WindowsDesktop.RunKey}, '{WindowsDesktop.RunValue}'), and now:\n  {Tray.RunCommand(config)}");
-                if (OldTaskExists(host))
+                if (OldTaskExists(host, config))
                     Print(host.Out, $"Would remove the old task '{AutoStart.OldTaskName}' (the Python claude-keep-awake), and stop its watcher.");
             }
             Print(host.Out, !config.StartMenu
@@ -72,7 +72,7 @@ public static partial class Cli
         // Install stops the watcher before replacing its program. Whatever happens after that, it must not be
         // left stopped: if install doesn't get as far as registering (and so starting) the task, it's started
         // again as it was. Otherwise a failed copy or settings write left no watcher until the next logon.
-        var task = host.Tasks(AutoStart.TaskName);
+        var task = host.Tasks(AutoStart.TaskName, config.InstallDir);
         var stopped = false;
         var enabled = false;
         var trayWasRunning = false;
@@ -141,7 +141,7 @@ public static partial class Cli
             {
                 try
                 {
-                    if (host.Tasks(AutoStart.OldTaskName).Disable())
+                    if (host.Tasks(AutoStart.OldTaskName, config.InstallDir).Disable())
                         Print(host.Out, $"The old task '{AutoStart.OldTaskName}' is removed (and its watcher stopped).");
                     Directory.CreateDirectory(Path.GetDirectoryName(config.Path)!);
                     var command = task.Enable(exe, taskArgs, Path.GetDirectoryName(config.Path));
@@ -310,7 +310,7 @@ public static partial class Cli
     {
         try
         {
-            var info = host.Tasks(AutoStart.TaskName).Status();
+            var info = host.Tasks(AutoStart.TaskName, config.InstallDir).Status();
             return info is not null && info.TryGetValue("command", out var command)
                    && command.Contains(Install.HookExe(config.InstallDir), StringComparison.OrdinalIgnoreCase);
         }
@@ -403,7 +403,7 @@ public static partial class Cli
             {
                 Print(host.Out, $"\nWould remove the Task Scheduler task '{AutoStart.TaskName}', if it exists, and stop the watcher.");
                 Print(host.Out, "Would stop starting the tray icon at logon, and close it.");
-                if (OldTaskExists(host))
+                if (OldTaskExists(host, config))
                     Print(host.Out, $"Would remove the old task '{AutoStart.OldTaskName}' (the Python claude-keep-awake) too.");
             }
             if (ours)
@@ -424,7 +424,7 @@ public static partial class Cli
         {
             try
             {
-                Print(host.Out, host.Tasks(AutoStart.TaskName).Disable()
+                Print(host.Out, host.Tasks(AutoStart.TaskName, config.InstallDir).Disable()
                     ? "The watcher's task is removed (and the watcher stopped)."
                     : "There was no watcher task.");
             }
@@ -435,7 +435,7 @@ public static partial class Cli
             }
             try
             {
-                if (host.Tasks(AutoStart.OldTaskName).Disable())
+                if (host.Tasks(AutoStart.OldTaskName, config.InstallDir).Disable())
                     Print(host.Out, $"The old task '{AutoStart.OldTaskName}' is removed too.");
             }
             catch (Exception error) when (IsTaskError(error))
@@ -596,11 +596,11 @@ public static partial class Cli
 
     /// <summary>Whether the Python tool's task is there, for the dry runs. If Task Scheduler can't be asked, says
     /// so and answers no.</summary>
-    private static bool OldTaskExists(CliHost host)
+    private static bool OldTaskExists(CliHost host, Config config)
     {
         try
         {
-            return host.Tasks(AutoStart.OldTaskName).Status() is not null;
+            return host.Tasks(AutoStart.OldTaskName, config.InstallDir).Status() is not null;
         }
         catch (Exception error) when (IsTaskError(error))
         {
@@ -612,7 +612,7 @@ public static partial class Cli
     /// <summary>`autostart on|off|status`: the watcher's task and the tray's Run entry, together.</summary>
     private static int AutostartCommand(string action, Config config, CliHost host)
     {
-        var task = host.Tasks(AutoStart.TaskName);
+        var task = host.Tasks(AutoStart.TaskName, config.InstallDir);
         var desktop = host.Desktop;
         if (action == "on")
         {
