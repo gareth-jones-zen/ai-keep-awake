@@ -392,6 +392,9 @@ public static partial class Cli
         catch (Exception error) when (error is SettingsError or IOException or UnauthorizedAccessException)
         {
             Print(host.Err, error.Message);
+            // The backups are copies of Claude Code's settings from before this tool changed them: needed now.
+            if (options.Purge && SettingsBackups(path) is { Count: > 0 } kept)
+                Print(host.Err, $"Nothing was deleted; the backups of {path} are kept: {string.Join(", ", kept)}.");
             if (options.Interactive)
                 Pause(host);
             return 2;
@@ -411,8 +414,13 @@ public static partial class Cli
             Print(host.Out, keepPrograms
                 ? $"Would leave the programs in {config.InstallDir} (--no-autostart leaves the task that runs them)."
                 : $"Would delete the programs in {config.InstallDir}.");
-            Print(host.Out, $"Would keep {InstallRecord.PathFor(config)}, noting the uninstall"
-                            + (options.Purge ? $"; and delete the settings file, the log and the state file." : "."));
+            var byPersonDry = (options.ManagedBy ?? InstallRecord.Person) != InstallRecord.RightHand;
+            Print(host.Out, !options.Purge
+                ? $"Would keep {InstallRecord.PathFor(config)}, noting the uninstall."
+                : "Would delete the settings file, the log, the state file"
+                  + (byPersonDry ? "" : $", {InstallRecord.PathFor(config)}")
+                  + $" and this tool's backups of {path} once its hooks are out"
+                  + (byPersonDry ? $"; and keep {InstallRecord.PathFor(config)}, noting that you removed it." : "."));
             return 0;
         }
         Print(host.Out, report.Changed
@@ -509,9 +517,43 @@ public static partial class Cli
         var left = new List<string>();
         if (options.Purge)
         {
+            // Nothing of the tool's is left (1.4.2), except install.json when the person removed it themselves: it's
+            // what stops right-hand putting the tool back unasked. Right-hand's own uninstall --purge-state removes it.
+            var undeleted = new List<string>();
             foreach (var file in new[] { config.Path, config.LogFile, config.StateFile, ReleaseCheck.PathFor(config) })
-                TryDelete(file);
-            Print(host.Out, "The settings file, the log and the state file are deleted (--purge).");
+                if (!TryDelete(file))
+                    undeleted.Add(file);
+            if (!byPerson && !TryDelete(InstallRecord.PathFor(config)))
+                undeleted.Add(InstallRecord.PathFor(config));
+            Print(host.Out, "The settings file, the log and the state file are deleted"
+                            + (byPerson ? "" : ", and the record of the install") + " (--purge).");
+            // The backups of Claude Code's settings are needed only if the hooks didn't come out: kept unless they're
+            // seen to be gone.
+            var backups = SettingsBackups(path);
+            if (HooksGone(path))
+            {
+                foreach (var backup in backups)
+                    if (!TryDelete(backup))
+                        undeleted.Add(backup);
+                if (backups.Count > 0)
+                    Print(host.Out, $"Its {backups.Count} backup(s) of {path} are deleted: its hooks are out.");
+            }
+            else if (backups.Count > 0)
+            {
+                Print(host.Err, $"Its hooks may still be in {path}, so its backups of it are kept: {string.Join(", ", backups)}.");
+                failed = true;
+            }
+            TryDeleteEmptyFolder(config.LeasesDir);
+            foreach (var folder in new[] { InstallRecord.StateDir(config), Path.GetDirectoryName(Path.GetFullPath(config.Path))! })
+                if (string.Equals(Path.GetFileName(folder.TrimEnd('\\', '/')), "ai-keep-awake", StringComparison.OrdinalIgnoreCase))
+                    TryDeleteEmptyFolder(folder);   // its own folder only, and only if empty
+            if (undeleted.Count > 0)
+            {
+                Print(host.Err, $"Couldn't delete: {string.Join(", ", undeleted)}.");
+                failed = true;
+            }
+            if (byPerson)
+                Print(host.Out, $"Kept: {InstallRecord.PathFor(config)}, which says you removed it, so right-hand asks before putting it back.");
         }
         else
         {
@@ -519,10 +561,10 @@ public static partial class Cli
                 left.Add($"the settings file ({config.Path})");
             if (File.Exists(config.LogFile))
                 left.Add($"the log ({config.LogFile})");
+            Print(host.Out, $"Kept{(left.Count > 0 ? $": {string.Join(", ", left)}, and" : ":")} {InstallRecord.PathFor(config)}, "
+                            + (byPerson ? "which says you removed it, so right-hand asks before putting it back." : "a record of the install.")
+                            + (left.Count > 0 ? " `uninstall --purge` deletes the first." : ""));
         }
-        Print(host.Out, $"Kept{(left.Count > 0 ? $": {string.Join(", ", left)}, and" : ":")} {InstallRecord.PathFor(config)}, "
-                        + (byPerson ? "which says you removed it, so right-hand asks before putting it back." : "a record of the install.")
-                        + (left.Count > 0 ? " `uninstall --purge` deletes the first." : ""));
         if (options.Interactive)
         {
             Print(host.Out, failed ? "\nUninstalled, with the problems above." : "\nai-keep-awake is uninstalled.");
@@ -562,6 +604,57 @@ public static partial class Cli
             if (attempt >= attempts)
                 return false;
             Thread.Sleep(pause ?? TimeSpan.FromMilliseconds(500));
+        }
+    }
+
+    /// <summary>This tool's backups of Claude Code's settings file, beside it (Install.Change's
+    /// settings.json.ai-keep-awake-yyyyMMdd-HHmmss[-n].bak), oldest first.</summary>
+    internal static List<string> SettingsBackups(string settingsPath)
+    {
+        try
+        {
+            var folder = Path.GetDirectoryName(Path.GetFullPath(settingsPath))!;
+            if (!Directory.Exists(folder))
+                return [];
+            var pattern = new System.Text.RegularExpressions.Regex(
+                "^" + System.Text.RegularExpressions.Regex.Escape(Path.GetFileName(settingsPath)) + @"\.ai-keep-awake-\d{8}-\d{6}(-\d+)?\.bak$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return Directory.EnumerateFiles(folder, Path.GetFileName(settingsPath) + ".ai-keep-awake-*.bak")
+                .Where(file => pattern.IsMatch(Path.GetFileName(file))).Order(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>Whether Claude Code's settings are seen to have none of this tool's hooks (nor the Python tool's): no
+    /// file, or one that reads and has none. A file that can't be read isn't taken as clean.</summary>
+    internal static bool HooksGone(string settingsPath)
+    {
+        if (!File.Exists(settingsPath))
+            return true;
+        try
+        {
+            Install.Read(settingsPath);
+        }
+        catch (Exception error) when (error is SettingsError or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+        return Install.Installed(settingsPath).Count == 0 && Install.Installed(settingsPath, old: true).Count == 0;
+    }
+
+    private static void TryDeleteEmptyFolder(string folder)
+    {
+        try
+        {
+            if (Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(folder).Any())
+                Directory.Delete(folder);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // left: an empty folder, harmless
         }
     }
 

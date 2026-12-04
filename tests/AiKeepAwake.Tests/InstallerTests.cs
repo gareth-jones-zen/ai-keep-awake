@@ -231,21 +231,74 @@ public class InstallerTests : Temp
     }
 
     [Fact]
-    public void Uninstall_purge_deletes_the_settings_and_the_log_but_keeps_install_json()
+    public void Uninstall_purge_by_the_person_deletes_all_but_install_json_which_says_they_removed_it()
     {
         Assert.Equal(0, Run("install", "--no-autostart"));
         Directory.CreateDirectory(Path.GetDirectoryName(configPath)!);
         File.WriteAllText(configPath, "");
         File.WriteAllText(Loaded().LogFile, "log");
         Assert.Equal(0, Run("uninstall", "--dry-run", "--purge"));
-        Assert.Contains("and delete the settings file, the log and the state file", Text);
+        Assert.Contains("Would delete the settings file, the log, the state file and this tool's backups of", Text);
+        Assert.Contains("and keep " + InstallRecord.PathFor(Loaded()) + ", noting that you removed it", Text);
         Assert.True(File.Exists(configPath));
         Assert.Equal(0, Run("uninstall"));
         Assert.Contains("the settings file", Text);                          // kept, and said so
+        Assert.NotEmpty(Cli.SettingsBackups(settings));               // install's and uninstall's backups
         Assert.Equal(0, Run("uninstall", "--purge"));
         Assert.False(File.Exists(configPath));
         Assert.False(File.Exists(Path.Combine(Folder, "Local", "ai-keep-awake", "ai-keep-awake.log")));
-        Assert.NotNull(InstallRecord.Read(Config.Load(configPath, Env)));
+        Assert.Empty(Cli.SettingsBackups(settings));
+        Assert.Contains("backup(s) of " + settings + " are deleted: its hooks are out", Text);
+        Assert.True(InstallRecord.Read(Config.Load(configPath, Env))!.RemovedByPerson);   // so right-hand asks first
+        Assert.Contains("Kept: " + InstallRecord.PathFor(Loaded()) + ", which says you removed it", Text);
+        Assert.Equal("""{"model":"opus"}""", JsonNode.Parse(File.ReadAllText(settings))!.ToJsonString());
+    }
+
+    [Fact]
+    public void Uninstall_purge_by_right_hand_leaves_nothing_of_the_tools()
+    {
+        // right-hand's uninstall --purge-state (4 Dec 2026): nothing left but Claude Code's own settings, as they were.
+        Assert.Equal(0, Run("install", "--managed-by", "right-hand"));
+        var config = Loaded();
+        File.WriteAllText(config.LogFile, "log");
+        var stateDir = InstallRecord.StateDir(config);
+        Assert.True(File.Exists(InstallRecord.PathFor(config)));
+        Assert.Single(Cli.SettingsBackups(settings));
+        Assert.Equal(0, Run("uninstall", "--managed-by", "right-hand", "--dry-run", "--purge"));
+        Assert.Contains($"Would delete the settings file, the log, the state file, {InstallRecord.PathFor(config)} and this tool's backups", Text);
+        Assert.Equal(0, Run("uninstall", "--managed-by", "right-hand", "--purge"));
+        Assert.False(File.Exists(InstallRecord.PathFor(config)));
+        Assert.Empty(Cli.SettingsBackups(settings));
+        Assert.False(Directory.Exists(stateDir));
+        Assert.False(Directory.Exists(installDir));
+        Assert.DoesNotContain("Kept", Text);
+        Assert.Equal(["settings.json"], Directory.GetFiles(Path.GetDirectoryName(settings)!).Select(Path.GetFileName));
+        Assert.Equal("""{"model":"opus"}""", JsonNode.Parse(File.ReadAllText(settings))!.ToJsonString());
+    }
+
+    [Fact]
+    public void Uninstall_purge_keeps_the_backups_and_says_where_when_the_hooks_cant_be_taken_out()
+    {
+        Assert.Equal(0, Run("install", "--no-autostart", "--managed-by", "right-hand"));
+        var backups = Cli.SettingsBackups(settings);
+        Assert.Single(backups);
+        var record = InstallRecord.PathFor(Loaded());
+        File.WriteAllText(settings, "{ not json");                           // Claude Code's settings broken since
+        Assert.Equal(2, Run("uninstall", "--managed-by", "right-hand", "--purge"));
+        Assert.Contains("the backups of " + settings + " are kept: " + backups[0], Text);
+        Assert.Equal(backups, Cli.SettingsBackups(settings));
+        Assert.True(File.Exists(record));
+    }
+
+    [Fact]
+    public void Only_this_tools_backups_count()
+    {
+        var folder = Path.GetDirectoryName(settings)!;
+        foreach (var name in new[] { "settings.json.ai-keep-awake-20261204-081140.bak", "settings.json.ai-keep-awake-20261204-081140-2.bak",
+                     "settings.json.bak", "settings.json.ai-keep-awake-mine.bak", "settings.local.json.ai-keep-awake-20261204-081140.bak" })
+            File.WriteAllText(Path.Combine(folder, name), "{}");
+        Assert.Equal(["settings.json.ai-keep-awake-20261204-081140-2.bak", "settings.json.ai-keep-awake-20261204-081140.bak"],
+            Cli.SettingsBackups(settings).Select(Path.GetFileName));
     }
 
     [Fact]

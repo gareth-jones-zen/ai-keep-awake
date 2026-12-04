@@ -50,7 +50,7 @@ README does.
 | To | Do |
 |---|---|
 | Upgrade | Extract the new release and double-click its `ai-keep-awake.exe` ("Upgrade 1.1.0 to 1.2.0? [Y/n]"), or run its `install`. It replaces the installed programs, even while hooks are running the old ones, and restarts the watcher and the tray. The tray says when a new release is out (below); it never installs one itself |
-| Uninstall | **Settings > Apps > ai-keep-awake > Uninstall**, or `ai-keep-awake uninstall`. It takes out the hooks, the task and the tray at logon, the Start menu and Settings > Apps entries and the leases, and deletes the programs. It keeps your settings file and the log (`--purge` deletes them), and `install.json`, which notes that you removed it |
+| Uninstall | **Settings > Apps > ai-keep-awake > Uninstall**, or `ai-keep-awake uninstall`. It takes out the hooks, the task and the tray at logon, the Start menu and Settings > Apps entries and the leases, and deletes the programs. It keeps your settings file and the log (`--purge` deletes them), and `install.json`, which notes that you removed it. `--purge` (1.4.2) also deletes its backups of Claude Code's settings (`settings.json.ai-keep-awake-*.bak`, beside it), once it has seen its hooks are out (if they aren't, they're kept and it says where), and its empty folders; `install.json` goes too when right-hand uninstalls it (`--managed-by right-hand`, as `right-hand uninstall --purge-state` does), so nothing of it is left |
 | Check | The tray icon; or `ai-keep-awake status` |
 
 ### The three programs
@@ -222,7 +222,7 @@ ai-keep-awake --version
 |---|---|
 | `--dry-run` | Shows the change to `settings.json` and what else it would remove |
 | `--no-autostart` | Leaves the watcher's task, and so the programs it runs |
-| `--purge` | Deletes the settings file, the log and the state file too |
+| `--purge` | Deletes the settings file, the log and the state file too, and (1.4.2) its backups of Claude Code's settings once its hooks are seen to be out (kept, and named, if not), its empty folders, and `install.json` unless you removed it yourself (that record is what stops right-hand putting it back unasked) |
 | `--interactive` | Asks once first, and waits for Enter at the end: what Settings > Apps runs |
 | `--managed-by WHO` | Who's removing it. Without it (or as `person`), `install.json` records that you removed it, so an installer that manages it (right-hand) asks you rather than quietly putting it back |
 
