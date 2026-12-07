@@ -12,8 +12,7 @@ public abstract class Temp : IDisposable
 
     protected Temp()
     {
-        Folder = Path.Combine(Path.GetTempPath(), "ai-keep-awake-tests", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(Folder);
+        Folder = TestTemp.NewFolder();
         LeasesDir = Path.Combine(Folder, "leases");
         EnvVars = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -40,13 +39,7 @@ public abstract class Temp : IDisposable
 
     public void Dispose()
     {
-        try
-        {
-            Directory.Delete(Folder, recursive: true);
-        }
-        catch (IOException)
-        {
-        }
+        TestTemp.Delete(Folder);
         GC.SuppressFinalize(this);
     }
 

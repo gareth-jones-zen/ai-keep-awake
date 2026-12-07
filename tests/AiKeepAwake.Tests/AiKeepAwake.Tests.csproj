@@ -11,6 +11,10 @@
     <None Include="TestData\*.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
+    <!-- The tools' shared test temp space (background-tools-lib's README, "Test temp space"). -->
+    <Compile Include="$(BackgroundToolsLib)tests\Shared\TestTemp.cs" Link="TestTemp.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\..\src\AiKeepAwake\AiKeepAwake.csproj" />
     <!-- Built first, so the hook tests can run the real background program as Claude Code does. -->
     <ProjectReference Include="..\..\src\AiKeepAwake.Background\AiKeepAwake.Background.csproj" ReferenceOutputAssembly="false" />
