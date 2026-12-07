@@ -42,10 +42,16 @@ public static class Install
         ("PreToolUse", null, "busy"),
         ("SubagentStart", null, "busy"),
         ("Stop", null, "stop"),
+        ("SubagentStop", null, "substop"),
         ("StopFailure", null, "idle"),
         ("Notification", "idle_prompt", "idle"),
         ("SessionEnd", null, "end"),
     ];
+
+    /// <summary>The events install would add a hook to that aren't among those installed (a release that added one,
+    /// before install has run again).</summary>
+    public static List<string> Missing(IReadOnlyCollection<string> installed) =>
+        Events.Select(e => e.Event).Where(name => !installed.Contains(name)).ToList();
 
     public static string HookExe(string installDir) => Path.Combine(installDir, BackgroundExe);
 

@@ -348,12 +348,12 @@ public class InstallerTests : Temp
         Assert.Contains($"ai-keep-awake {Cli.Version}", text);
         Assert.Contains("This will:", text);
         Assert.Contains($"  - copy its programs to {installDir}", text);
-        Assert.Contains("(7 events; the file is backed up first)", text);
+        Assert.Contains("(8 events; the file is backed up first)", text);
         Assert.Contains("No admin rights needed.", text);
         Assert.Contains("Install? [Y/n]", text);
         Assert.Contains("Done.", text);
         Assert.Contains("Press Enter to close.", text);
-        Assert.Equal(7, Install.Installed(settings).Count);
+        Assert.Equal(8, Install.Installed(settings).Count);
         Assert.Contains("enable ai-keep-awake watch", tasks.Calls);
         Assert.NotNull(desktop.Run);
     }
@@ -388,7 +388,7 @@ public class InstallerTests : Temp
         File.WriteAllText(settings, "{}");
         input = "r\n\n";
         Assert.Equal(0, Cli.Guided(Host()));
-        Assert.Equal(7, Install.Installed(settings).Count);
+        Assert.Equal(8, Install.Installed(settings).Count);
         input = "u\ny\n\n";
         Assert.Equal(0, Cli.Guided(Host()));
         Assert.Empty(Install.Installed(settings));

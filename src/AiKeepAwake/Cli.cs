@@ -38,7 +38,7 @@ public static partial class Cli
             ai-keep-awake config             create the settings file (if missing) and say where it is
             ai-keep-awake watch              the watcher itself (what autostart runs)
             ai-keep-awake autostart on|off|status
-            ai-keep-awake hook busy|stop|idle|end    what the hooks run (reads the hook's JSON on stdin)
+            ai-keep-awake hook busy|stop|substop|idle|end  what the hooks run (reads the hook's JSON on stdin)
 
         options:
           -h, --help       show this help message and exit

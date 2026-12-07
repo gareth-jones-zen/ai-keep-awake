@@ -51,9 +51,17 @@ public sealed class WindowsSystem : ISystem
 ///
 /// While it holds the request, it locks the session where Windows would have locked it (LockPoint), unless
 /// another program is keeping the display on (a call, a video, a presentation), because then Windows wouldn't
-/// have locked either. It never changes a setting and never simulates input.</summary>
+/// have locked either. It never changes a setting and never simulates input.
+///
+/// It also says in the log, on a change only, what a session's background work is doing: "background: NAME waiting
+/// on 1 agent, 1 command (allowance to 19:28)" when a lease says background work is open (or lists something else),
+/// "background: NAME finished (Stop, nothing in flight)" when the hook has cleared it, and, when a background lease
+/// runs out with work still listed, "... NAME's allowance ran out with 1 command still listed (last event ...)", on
+/// the "released" line if that's what released the request. The decision to hold doesn't read any of it.</summary>
 public sealed class Watcher
 {
+    public const string NoSession = "no Claude Code session is working";
+
     public const double SettingsEvery = 60;   // re-read Windows' settings this often, so a change in Settings applies within a minute
     public const double AliveEvery = 3600;
     public const double StateEvery = 60;
@@ -74,6 +82,9 @@ public sealed class Watcher
     private (bool? Mains, double Idle, LockPoint Point)? last;
     private (int Sessions, bool Manual, bool Paused)? written;
     private string? writtenWhy;
+
+    /// <summary>The sessions whose background work is open and live, as last logged: for the log's lines on a change.</summary>
+    private readonly Dictionary<string, (string Name, string Tasks, long? Pid, string Path)> waiting = new(StringComparer.Ordinal);
 
     public Watcher(Config config, ISystem system, Action<string> log, Action<string, IReadOnlyList<string>> notify,
         Func<long, bool>? alive = null)
@@ -110,7 +121,7 @@ public sealed class Watcher
         if (pause is not null)
             return (false, pause.Until is { } until ? $"paused until {Control.Clock(until)}" : "paused until resumed");
         if (sessions == 0 && manual is null)
-            return (false, "no Claude Code session is working");
+            return (false, NoSession);
         if (config.MainsOnly && mains == false)
             return (false, "on battery");
         if (idle >= config.UnattendedSeconds)
@@ -136,7 +147,9 @@ public sealed class Watcher
 
     public void Step(double now)
     {
-        Live = Leases.Live(config.LeasesDir, now, config.CheckPid, alive);
+        var all = Leases.Read(config.LeasesDir);
+        Live = Leases.Live(all, now, config.CheckPid, alive);
+        var ranOut = Background(all, now);
         var pause = Control.ReadPause(config);
         if (pause is not null && !Control.Paused(pause, now))
         {
@@ -160,8 +173,17 @@ public sealed class Watcher
             request.Hold(want);
             (Held, Since) = (want, now);
             var mainsText = mains switch { true => "mains", false => "battery", null => "power source unknown" };
-            log($"{(want ? "holding" : "released")}: {why}; idle {Py.Fixed(idle / 60, 0)} min, {mainsText}");
+            // An allowance running out is said on the line it caused, if it's what released the request.
+            var because = "";
+            if (!want && why == NoSession && ranOut.Count > 0)
+            {
+                because = "; " + string.Join("; ", ranOut);
+                ranOut.Clear();
+            }
+            log($"{(want ? "holding" : "released")}: {why}{because}; idle {Py.Fixed(idle / 60, 0)} min, {mainsText}");
         }
+        foreach (var line in ranOut)
+            log($"background: {line}");
         Why = why;
 
         // The cap: say so once, if sessions are still working when it lets the laptop sleep (not while paused, when
@@ -217,6 +239,48 @@ public sealed class Watcher
             (stateAt, written, writtenWhy) = (now, shown, why);
             WriteState(now, mains, idle, point);
         }
+    }
+
+    /// <summary>Log what changed in the sessions' background work since the last step, and return a clause for each
+    /// background lease that ran out with its work still listed ("NAME's allowance ran out with 1 command still listed
+    /// (last event SubagentStart 17:35)"): each of those is a case the hooks didn't cover.</summary>
+    private List<string> Background(IReadOnlyList<Lease> all, double now)
+    {
+        var ranOut = new List<string>();
+        var open = new HashSet<string>(StringComparer.Ordinal);
+        var running = alive ?? Leases.PidAlive;
+        foreach (var lease in all.Where(lease => lease.Bg && !lease.IsManual))
+        {
+            var name = TrayView.Project(lease);
+            var gone = config.CheckPid && lease.Pid is { } pid && !running(pid);
+            if (lease.Until > now && !gone)
+            {
+                open.Add(lease.Session);
+                var tasks = lease.Waiting.Length > 0 ? lease.Waiting : "background work";
+                if (!waiting.TryGetValue(lease.Session, out var was) || was.Tasks != tasks)
+                    log($"background: {name} waiting on {tasks} (allowance to {Control.Clock(lease.Until)})");
+                waiting[lease.Session] = (name, tasks, lease.Pid, lease.Path);
+            }
+            else if (waiting.Remove(lease.Session, out var was))
+            {
+                if (gone)
+                    log($"background: {name} ended (its Claude Code process has gone)");
+                else
+                    ranOut.Add($"{name}'s allowance ran out with {was.Tasks} still listed (last event "
+                               + $"{(string.IsNullOrEmpty(lease.Event) ? "?" : lease.Event)}"
+                               + $"{(lease.At is { } at ? " " + Control.Clock(at) : "")})");
+            }
+        }
+        // No longer a background lease: the hook cleared it (a Stop with nothing in flight, or the session's end).
+        foreach (var (session, was) in waiting.Where(pair => !open.Contains(pair.Key)).ToList())
+        {
+            if (all.All(lease => lease.Session != session) && File.Exists(was.Path))
+                continue;   // there, but not readable this moment (being replaced): look again at the next check
+            waiting.Remove(session);
+            var closed = config.CheckPid && was.Pid is { } pid && !running(pid);
+            log(closed ? $"background: {was.Name} ended (the session closed)" : $"background: {was.Name} finished (Stop, nothing in flight)");
+        }
+        return ranOut;
     }
 
     public void WriteState(double now, bool? mains, double idle, LockPoint point)

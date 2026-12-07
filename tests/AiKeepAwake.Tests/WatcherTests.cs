@@ -9,6 +9,7 @@ public class WatcherTests : Temp
     private readonly FakeSystem system = new();
     private readonly List<string> logged = [];
     private readonly List<string> notified = [];
+    private readonly HashSet<long> dead = [];
     private readonly Watcher watcher;
 
     public WatcherTests()
@@ -16,13 +17,115 @@ public class WatcherTests : Temp
         config = NewConfig();
         config.LeasesDir = LeasesDir;
         config.StateFile = Path.Combine(Folder, "state.json");
-        watcher = new Watcher(config, system, logged.Add, (title, _) => notified.Add(title), alive: _ => true);
+        watcher = new Watcher(config, system, logged.Add, (title, _) => notified.Add(title), alive: pid => !dead.Contains(pid));
     }
 
     private void Session(double until = Now + 900, string name = "s1")
     {
         Directory.CreateDirectory(LeasesDir);
         File.WriteAllText(Path.Combine(LeasesDir, $"{name}.json"), $"{{\"until\": {Py.Repr(until)}, \"bg\": false, \"pid\": 1}}");
+    }
+
+    private void Waiting(string tasks, double until = Now + 7200, string name = "s1", string lastEvent = "Stop", double at = Now,
+        string cwd = "my-right-hand", long pid = 1)
+    {
+        Directory.CreateDirectory(LeasesDir);
+        File.WriteAllText(Path.Combine(LeasesDir, $"{name}.json"),
+            $"{{\"until\": {Py.Repr(until)}, \"bg\": true, \"pid\": {pid}, \"cwd\": \"C:\\\\work\\\\{cwd}\", \"event\": \"{lastEvent}\", "
+            + $"\"at\": {Py.Repr(at)}, \"agent\": \"claude-code\", \"tasks\": {tasks}, \"bg_since\": {Py.Repr(Now)}}}");
+    }
+
+    private List<string> Background => logged.Where(line => line.StartsWith("background:", StringComparison.Ordinal)).ToList();
+
+    [Fact]
+    public void Says_what_background_work_is_waited_on_and_when_it_finished()
+    {
+        Waiting("{\"shell\": 1, \"subagent\": 1}");
+        Step();
+        Assert.True(system.Req.Held);
+        Assert.Equal([$"background: my-right-hand waiting on 1 agent, 1 command (allowance to {Control.Clock(Now + 7200)})"], Background);
+
+        Waiting("{\"shell\": 1, \"subagent\": 1}", until: Now + 600 + 7200, lastEvent: "PreToolUse");   // renewed: nothing new to say
+        Step(now: Now + 600);
+        Assert.Single(Background);
+
+        Waiting("{\"monitor\": 1, \"shell\": 1}", until: Now + 1200 + 7200, lastEvent: "SubagentStop");   // the list changed
+        Step(now: Now + 1200);
+        Assert.Equal($"background: my-right-hand waiting on 1 command, 1 monitor (allowance to {Control.Clock(Now + 1200 + 7200)})", Background[^1]);
+
+        File.Delete(Path.Combine(LeasesDir, "s1.json"));            // the Stop with nothing in flight
+        Step(now: Now + 1215);
+        Assert.False(system.Req.Held);
+        Assert.Equal("background: my-right-hand finished (Stop, nothing in flight)", Background[^1]);
+        Assert.Equal(3, Background.Count);
+        Assert.Equal("released: no Claude Code session is working; idle 0 min, mains", logged[^1]);
+        Step(now: Now + 1230);
+        Assert.Equal(3, Background.Count);                          // said once
+    }
+
+    [Fact]
+    public void An_allowance_running_out_with_work_still_listed_is_said_on_the_released_line()
+    {
+        Waiting("{\"shell\": 1}", until: Now + 100, lastEvent: "SubagentStart", at: Now - 7100);
+        Step(idle: 60);
+        Assert.True(system.Req.Held);
+        Step(now: Now + 101, idle: 82 * 60);
+        Assert.False(system.Req.Held);
+        Assert.Contains("released: no Claude Code session is working; my-right-hand's allowance ran out with 1 command still listed "
+                        + $"(last event SubagentStart {Control.Clock(Now - 7100)}); idle 82 min, mains", logged);
+        Assert.Single(Background);                                  // only "waiting on": the released line said the rest
+        Assert.Equal("no Claude Code session is working", watcher.Why);   // what the tray reads is unchanged
+        Step(now: Now + 116, idle: 82 * 60);
+        Assert.Single(logged, line => line.Contains("allowance ran out"));
+
+        // The session's next event reopens it, and that's said again.
+        Waiting("{\"shell\": 1}", until: Now + 200 + 7200, lastEvent: "SubagentStart", at: Now + 200);
+        Step(now: Now + 200, idle: 0);
+        Assert.True(system.Req.Held);
+        Assert.Equal(2, Background.Count(line => line.Contains("waiting on 1 command")));
+    }
+
+    [Fact]
+    public void An_allowance_running_out_while_another_session_works_gets_its_own_line()
+    {
+        Session(until: Now + 9999, name: "other");
+        Waiting("{\"shell\": 2}", until: Now + 100, lastEvent: "Stop", at: Now - 7100);
+        Step();
+        Step(now: Now + 101);
+        Assert.True(system.Req.Held);                               // the other session still holds it
+        Assert.Equal($"background: my-right-hand's allowance ran out with 2 commands still listed (last event Stop {Control.Clock(Now - 7100)})",
+            Background[^1]);
+        Assert.DoesNotContain(logged, line => line.StartsWith("released", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_background_lease_whose_process_has_gone_is_still_ignored()
+    {
+        dead.Add(7);
+        Waiting("{\"shell\": 1}", pid: 7);
+        Step();
+        Assert.False(system.Req.Held);                              // however long its allowance
+        Assert.Empty(watcher.Live);
+        Assert.Empty(Background);
+
+        Waiting("{\"subagent\": 1}", name: "s2", cwd: "right-hand", pid: 8);
+        Step(now: Now + 15);
+        Assert.True(system.Req.Held);
+        dead.Add(8);                                                // Claude Code closed without a SessionEnd
+        Step(now: Now + 30);
+        Assert.False(system.Req.Held);
+        Assert.Equal("background: right-hand ended (its Claude Code process has gone)", Background[^1]);
+        Assert.Contains("released: no Claude Code session is working; idle 0 min, mains", logged);
+    }
+
+    [Fact]
+    public void A_background_lease_without_tasks_is_waited_on_all_the_same()
+    {
+        Directory.CreateDirectory(LeasesDir);
+        File.WriteAllText(Path.Combine(LeasesDir, "s1.json"), $"{{\"until\": {Py.Repr(Now + 900)}, \"bg\": true, \"pid\": 1}}");
+        Step();
+        Assert.True(system.Req.Held);
+        Assert.Equal([$"background: s1 waiting on background work (allowance to {Control.Clock(Now + 900)})"], Background);
     }
 
     private void Step(double now = Now, double? idle = null)

@@ -6,27 +6,36 @@ using WinBackground;
 namespace AiKeepAwake;
 
 /// <summary>The Claude Code hook: writes or clears this session's lease. Claude Code runs it on every prompt and
-/// tool call, as `ai-keep-awake-background.exe hook busy|stop|idle|end [--dir FOLDER] [--lease SECONDS]
+/// tool call, as `ai-keep-awake-background.exe hook busy|stop|substop|idle|end [--dir FOLDER] [--lease SECONDS]
 /// [--bg-lease SECONDS]`.
 ///
 /// It reads the hook's JSON from stdin and keeps one small file per session, {"until": epoch, "bg": bool, ...},
 /// in FOLDER (default %LOCALAPPDATA%\ai-keep-awake\leases). The watcher keeps the laptop awake while any file's
 /// "until" is in the future.
 ///
-///     busy   UserPromptSubmit, PreToolUse, SubagentStart: a lease of --lease seconds (15 minutes). Skipped if
-///            renewed under a minute ago, so a burst of tool calls costs one write.
-///     stop   Stop: if background_tasks has anything still running, a background lease of --bg-lease seconds
-///            (45 minutes); otherwise the turn is over, so the lease goes.
-///     idle   Notification idle_prompt and StopFailure: the lease goes, unless it's a background one (idle_prompt
-///            fires while a background shell or subagent is still working).
-///     end    SessionEnd: the lease goes.
+///     busy     UserPromptSubmit, PreToolUse, SubagentStart: a lease of --lease seconds (15 minutes). Skipped if
+///              renewed under a minute ago, so a burst of tool calls costs one write. While the session's
+///              background work is open (below), the full background allowance instead.
+///     stop     Stop: if background_tasks has anything still running, the session's background work is open: a
+///              background lease of --bg-lease seconds (120 minutes), with a count of the tasks per type.
+///              Otherwise nothing is in flight and the turn is over, so the lease goes.
+///     substop  SubagentStop: its background_tasks is the whole session's. With anything in flight besides the
+///              stopping agent itself, as a stop with background work; otherwise as busy (the main session's own
+///              Stop decides, or a foreground sub-agent finishing would clear the lease of a turn still working).
+///     idle     Notification idle_prompt and StopFailure: the lease goes, unless background work is open.
+///     end      SessionEnd: the lease goes.
+///
+/// A session's background work stays open, "bg": true, until Claude Code says nothing is in flight (a Stop with an
+/// empty list) or the session ends, not until the lease lapses: a long, silent background command fires no hook at
+/// all, so a lease that had lapsed is reopened as a background one by the session's next event. The lease's
+/// "tasks" is a count per type ({"shell": 1, "subagent": 1}), never a command or a description.
 ///
 /// Rules for a hook, all kept here: it always exits 0, prints nothing (Claude Code reads a hook's stdout as
 /// context or a decision), never waits on anything, and never reads the settings file (so it starts fast).
 /// AI_KEEP_AWAKE=0 turns it off.</summary>
 public static class Hook
 {
-    public const int Lease = 15 * 60, BgLease = 45 * 60, RenewAfter = 60;
+    public const int Lease = 15 * 60, BgLease = 120 * 60, RenewAfter = 60;
     public const string Agent = "claude-code";
     public const string OffSwitch = "AI_KEEP_AWAKE";
 
@@ -64,17 +73,35 @@ public static class Hook
         return (action, folder, lease, bgLease);
     }
 
-    /// <summary>Whether Stop's background_tasks still has anything working. The docs show only "running", so
-    /// anything not plainly finished counts.</summary>
-    public static bool InFlight(JsonNode? tasks)
+    /// <summary>Whether Stop's (or SubagentStop's) background_tasks still has anything working, leaving out the
+    /// task whose id is except (the stopping agent's own entry at a SubagentStop).</summary>
+    public static bool InFlight(JsonNode? tasks, string? except = null) => Counts(tasks, except).Count > 0;
+
+    /// <summary>What background_tasks has in flight, as a count per type. The docs show only "running", so anything
+    /// not plainly finished counts. Only the type is kept: never the command or the description.</summary>
+    public static SortedDictionary<string, long> Counts(JsonNode? tasks, string? except = null)
     {
+        var counts = new SortedDictionary<string, long>(StringComparer.Ordinal);
         if (tasks is not JsonArray list)
-            return false;
-        return list.Any(task => task is not JsonObject item
-                                || !Done.Contains(item.TryGetPropertyValue("status", out var status)
-                                    ? Py.Str(status).ToLowerInvariant()
-                                    : "running"));
+            return counts;
+        foreach (var task in list)
+        {
+            var type = "task";
+            if (task is JsonObject item)
+            {
+                if (Done.Contains(item.TryGetPropertyValue("status", out var status) ? Py.Str(status).ToLowerInvariant() : "running"))
+                    continue;
+                if (!string.IsNullOrEmpty(except) && Text(item["id"]) == except)
+                    continue;
+                type = BackgroundTasks.TypeName(item["type"]);
+            }
+            counts[type] = counts.GetValueOrDefault(type) + 1;
+        }
+        return counts;
     }
+
+    private static string? Text(JsonNode? node) =>
+        node is JsonValue value && value.GetValueKind() == JsonValueKind.String ? value.GetValue<string>() : null;
 
     public static string SafeName(string session)
     {
@@ -109,20 +136,42 @@ public static class Hook
         var old = ReadOld(path);
         old.TryGetPropertyValue("until", out var untilNode);
         var oldUntil = Py.Truthy(untilNode) ? Py.Float(untilNode) : 0;
-        var oldBg = old.TryGetPropertyValue("bg", out var bgNode) && Py.Truthy(bgNode) && oldUntil > time;
+        // Background work is open from a Stop (or SubagentStop) with something in flight until a Stop with nothing,
+        // or the session's end: a lease that has lapsed meanwhile is still a background one.
+        var oldBg = old.TryGetPropertyValue("bg", out var bgNode) && Py.Truthy(bgNode);
+
+        SortedDictionary<string, long>? inFlight = action switch
+        {
+            "stop" => Counts(data["background_tasks"]),
+            "substop" => Counts(data["background_tasks"], Text(data["agent_id"])),
+            _ => null,
+        };
+        if (action == "substop" && inFlight!.Count == 0)
+            action = "busy";   // nothing but the stopping agent itself: the main session's own Stop decides
 
         double until;
         bool bg;
+        JsonNode? tasks = null, bgSince = null;
         if (action == "busy")
         {
-            // Activity. A background lease stays a background lease (a background subagent's own tool calls land
-            // here too), and never gets shorter.
-            if (oldUntil - time > lease - RenewAfter)
-                return "skipped";   // renewed under a minute ago, or a longer background lease is running
-            (until, bg) = (time + lease, oldBg);
+            // Activity. While background work is open it renews the full background allowance (a background
+            // subagent's own tool calls land here too, and a silent command may be many minutes from its next
+            // event), and the lease never gets shorter.
+            var length = oldBg ? Math.Max(bgLease, lease) : lease;
+            if (oldUntil - time > length - RenewAfter)
+                return "skipped";   // renewed under a minute ago
+            (until, bg) = (Math.Max(time + length, oldBg ? oldUntil : 0), oldBg);
+            if (oldBg)
+                (tasks, bgSince) = (old["tasks"] as JsonObject, old["bg_since"]);
         }
-        else if (action == "stop" && InFlight(data["background_tasks"]))
+        else if (action is "stop" or "substop" && inFlight!.Count > 0)
+        {
             (until, bg) = (Math.Max(time + bgLease, oldBg ? oldUntil : 0), true);
+            var counts = new JsonObject();
+            foreach (var (type, count) in inFlight)
+                counts[type] = PyJson.Int(count);
+            (tasks, bgSince) = (counts, oldBg ? old["bg_since"] : null);
+        }
         else if (action == "idle" && oldBg)
             return "kept";
         else if (action is "stop" or "idle" or "end")
@@ -154,6 +203,12 @@ public static class Hook
             ["at"] = PyJson.Float(time),
             ["agent"] = Agent,
         };
+        if (bg)
+        {
+            record["tasks"] = tasks?.DeepClone() ?? new JsonObject();
+            record["bg_since"] = bgSince is JsonValue since && since.GetValueKind() == JsonValueKind.Number
+                ? since.DeepClone() : PyJson.Float(time);
+        }
         Directory.CreateDirectory(folder);
         var temp = $"{path}.{Environment.ProcessId}.tmp";
         File.WriteAllText(temp, PyJson.Dump(record), new UTF8Encoding(false));
@@ -173,7 +228,7 @@ public static class Hook
     private static readonly TimeSpan RetryPause = TimeSpan.FromMilliseconds(100);
 
     /// <summary>Do it, and if the file was busy (another reader that didn't share delete, a scanner), once more
-    /// after a moment. A lease that couldn't be cleared would keep the laptop awake for up to 45 minutes after
+    /// after a moment. A lease that couldn't be cleared would keep the laptop awake for up to two hours after
     /// the turn ended; one short wait on that rare path is worth it.</summary>
     private static void TwiceIfBusy(Action action)
     {

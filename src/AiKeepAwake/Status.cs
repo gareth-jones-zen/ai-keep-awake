@@ -19,8 +19,10 @@ public static partial class Cli
         var output = host.Out;
         var events = Install.Installed(config.ClaudeSettings);
         Print(output, $"Settings:   {config.Path}{(File.Exists(config.Path) ? "" : " (not created; defaults apply)")}");
+        var missing = events.Count > 0 ? Install.Missing(events) : [];
         Print(output, $"Hooks:      {(events.Count > 0 ? $"installed, {events.Count} events: {string.Join(", ", events)}" : "not installed")}"
-                      + $" ({config.ClaudeSettings})");
+                      + $" ({config.ClaudeSettings})"
+                      + (missing.Count > 0 ? $"; missing {string.Join(", ", missing)} (ai-keep-awake install --hooks-only)" : ""));
         var old = Install.Installed(config.ClaudeSettings, old: true);
         if (old.Count > 0)
             Print(output, $"Old hooks:  the Python claude-keep-awake's, {old.Count} events (install replaces them)");
@@ -87,7 +89,7 @@ public static partial class Cli
             bool? alive = lease.Pid is { } pid && pid != 0 ? Leases.PidAlive(pid) : null;
             var session = lease.Session.Length > 8 ? lease.Session[..8] : lease.Session;
             Print(output, $"Lease:      {session} {(live ? "live" : "expired")} until {Clock(lease.Until)}"
-                          + $"{(lease.Bg ? " (background)" : "")}, last {(string.IsNullOrEmpty(lease.Event) ? "?" : lease.Event)}, "
+                          + $"{(lease.Bg ? lease.Waiting.Length > 0 ? $" (background: {lease.Waiting})" : " (background)" : "")}, last {(string.IsNullOrEmpty(lease.Event) ? "?" : lease.Event)}, "
                           + $"Claude Code pid {(lease.Pid is { } p ? p.ToString(System.Globalization.CultureInfo.InvariantCulture) : "None")}"
                           + $" {(alive == true ? "running" : alive == false ? "gone" : "")}, {lease.Cwd ?? ""}");
         }

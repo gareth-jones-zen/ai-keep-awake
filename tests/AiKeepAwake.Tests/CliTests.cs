@@ -333,7 +333,7 @@ public class ConfigTests : Temp
     public void Defaults_without_a_file()
     {
         var config = Config.Load(Path.Combine(Folder, "missing.toml"), Env);
-        Assert.Equal((900, 2700, 3 * 3600.0), (config.LeaseSeconds, config.BackgroundLeaseSeconds, config.UnattendedSeconds));
+        Assert.Equal((900, 7200, 3 * 3600.0), (config.LeaseSeconds, config.BackgroundLeaseSeconds, config.UnattendedSeconds));
         Assert.Equal("windows", config.Lock);
         Assert.True(config.MainsOnly);
         Assert.Equal("An AI agent is working (Claude Code)", config.Reason);

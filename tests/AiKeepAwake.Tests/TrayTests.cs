@@ -25,7 +25,7 @@ public class TrayViewTests
         new("manual", until, false, untilOff ? 99 : null, null, null, "x", Lease.Manual, untilOff);
 
     private static TrayFacts Facts(JsonObject? state = null, IReadOnlyList<Lease>? live = null, Pause? pause = null, bool running = true,
-        int hooks = 7, InstallRecord? install = null, ReleaseInfo? release = null) => new()
+        int hooks = 8, InstallRecord? install = null, ReleaseInfo? release = null) => new()
     {
         Now = Now,
         WatcherRunning = running,
@@ -54,7 +54,7 @@ public class TrayViewTests
         Assert.Equal(["Locks after 5 min idle, where Windows would", "(sleep after 5 min, sign-in required every time)"], view.LockLines);
         Assert.Equal("Keep awake now", view.AwakeButton);
         Assert.Equal("Pause", view.PauseButton);
-        Assert.Equal("Watcher running. Hooks on 7 events. v1.2.0", view.Footer);
+        Assert.Equal("Watcher running. Hooks on 8 events. v1.2.0", view.Footer);
         Assert.Null(view.Problem);
     }
 
@@ -104,6 +104,19 @@ public class TrayViewTests
     }
 
     [Fact]
+    public void A_background_session_says_what_it_is_waiting_on()
+    {
+        var waiting = Session("s2", @"C:\work\right-hand", bg: true, until: Now + 7200) with
+        {
+            Tasks = new Dictionary<string, long> { ["shell"] = 1, ["subagent"] = 1 },
+        };
+        var view = TrayView.From(Facts(State(true, "1 session working"), [waiting]));
+        Assert.Equal([new SessionRow("right-hand", "background: 1 agent, 1 command", $"until {Control.Clock(Now + 7200)}")], view.Sessions);
+        // A lease from before 1.5.0 has no tasks.
+        Assert.Equal("background", TrayView.From(Facts(State(true, "1 session working"), [Session(bg: true)])).Sessions[0].What);
+    }
+
+    [Fact]
     public void Problems_come_first()
     {
         var stopped = TrayView.From(Facts(State(true, "1 session working"), [Session()], running: false));
@@ -111,11 +124,20 @@ public class TrayViewTests
         Assert.Equal("The watcher isn't running", stopped.Tooltip);
         Assert.Equal(TrayView.StartWatcher, stopped.Problem!.ActionId);
         Assert.Equal("Start it", stopped.Problem.Action);
-        Assert.Equal("Watcher not running. Hooks on 7 events. v1.2.0", stopped.Footer);
+        Assert.Equal("Watcher not running. Hooks on 8 events. v1.2.0", stopped.Footer);
 
         var hooks = TrayView.From(Facts(hooks: 0));
         Assert.Equal("The hooks aren't in Claude Code's settings", hooks.Tooltip);
         Assert.Equal(TrayView.PutHooksBack, hooks.Problem!.ActionId);
+
+        // Seven of the eight hooks (1.5.0's programs before install has run again): still working, with the one thing to do.
+        var seven = TrayView.From(Facts(State(true, "1 session working"), [Session()], hooks: 7));
+        Assert.Equal(TrayState.Awake, seven.State);
+        Assert.Equal("Keeping the laptop awake", seven.Headline);
+        Assert.Equal("Claude Code's settings have 7 of its 8 hooks.", seven.Problem!.Text);
+        Assert.Equal("Put them back", seven.Problem.Action);
+        Assert.Equal(TrayView.PutHooksBack, seven.Problem.ActionId);
+        Assert.NotEmpty(seven.LockLines);
 
         var stale = TrayView.From(Facts(State(true, "1 session working", updated: Now - 600)));
         Assert.Equal(TrayState.Problem, stale.State);
@@ -140,7 +162,7 @@ public class TrayViewTests
         var managed = TrayView.From(Facts(release: release, install: new InstallRecord("1.2.0", null, InstallRecord.RightHand, null)));
         Assert.Null(managed.ReleaseLine);
         Assert.Equal("Updated with right-hand, which decides the version", managed.FooterNote);
-        Assert.Equal("Watcher running. Hooks on 7 events. v1.2.0", managed.Footer);
+        Assert.Equal("Watcher running. Hooks on 8 events. v1.2.0", managed.Footer);
         Assert.Null(view.FooterNote);
         Assert.Null(TrayView.From(Facts(release: release with { Version = "1.2.0" })).ReleaseLine);
     }

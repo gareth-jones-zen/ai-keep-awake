@@ -159,9 +159,16 @@ public sealed record TrayView
             detail.Add("No Claude Code session is working; normal sleep");
         }
 
-        var rows = sessions.Take(5).Select(lease => new SessionRow(Project(lease), lease.Bg ? "background" : "working", $"until {Control.Clock(lease.Until)}")).ToList();
+        var rows = sessions.Take(5).Select(lease => new SessionRow(Project(lease),
+            lease.Bg ? lease.Waiting.Length > 0 ? $"background: {lease.Waiting}" : "background" : "working",
+            $"until {Control.Clock(lease.Until)}")).ToList();
         var lockLines = new List<string>();
-        if (problem is null)
+        var working = problem is null;
+        // Some of the hooks are there but not all (a release that added one, before install ran again): it still
+        // works as it did, so the state stays as it is, with the one thing to do.
+        if (working && facts.HookEvents < Install.Events.Length)
+            problem = new TrayProblem($"Claude Code's settings have {facts.HookEvents} of its {Install.Events.Length} hooks.", "Put them back", PutHooksBack);
+        if (working)
         {
             if (lockAfter is { } la2)
             {

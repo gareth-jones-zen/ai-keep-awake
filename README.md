@@ -23,7 +23,7 @@ programs (4 to 6 MB each), with nothing else to install first.
 ```
 This will:
   - copy its programs to C:\Users\you\AppData\Local\Programs\ai-keep-awake
-  - add its hooks to C:\Users\you\.claude\settings.json (7 events; the file is backed up first)
+  - add its hooks to C:\Users\you\.claude\settings.json (8 events; the file is backed up first)
   - start its watcher, and its tray icon, at each logon (Task Scheduler; the Run key)
   - add it to the Start menu, and to Settings > Apps so it can be uninstalled there
 No admin rights needed. Nothing else on the laptop is changed.
@@ -49,7 +49,7 @@ README does.
 
 | To | Do |
 |---|---|
-| Upgrade | Extract the new release and double-click its `ai-keep-awake.exe` ("Upgrade 1.1.0 to 1.2.0? [Y/n]"), or run its `install`. It replaces the installed programs, even while hooks are running the old ones, and restarts the watcher and the tray. The tray says when a new release is out (below); it never installs one itself |
+| Upgrade | Extract the new release and double-click its `ai-keep-awake.exe` ("Upgrade 1.1.0 to 1.2.0? [Y/n]"), or run its `install`. It replaces the installed programs, even while hooks are running the old ones, puts in any hook the new release adds, and restarts the watcher and the tray. The tray says when a new release is out (below); it never installs one itself |
 | Uninstall | **Settings > Apps > ai-keep-awake > Uninstall**, or `ai-keep-awake uninstall`. It takes out the hooks, the task and the tray at logon, the Start menu and Settings > Apps entries and the leases, and deletes the programs. It keeps your settings file and the log (`--purge` deletes them), and `install.json`, which notes that you removed it. `--purge` (1.4.2) also deletes its backups of Claude Code's settings (`settings.json.ai-keep-awake-*.bak`, beside it), once it has seen its hooks are out (if they aren't, they're kept and it says where), and its empty folders; `install.json` goes too when right-hand uninstalls it (`--managed-by right-hand`, as `right-hand uninstall --purge-state` does), so nothing of it is left |
 | Check | The tray icon; or `ai-keep-awake status` |
 
@@ -82,10 +82,19 @@ session in `%LOCALAPPDATA%\ai-keep-awake\leases\`:
 
 | Hook | What it does |
 |---|---|
-| UserPromptSubmit, PreToolUse, SubagentStart | A 15-minute lease. Skipped if it was renewed under a minute ago, so a burst of tool calls costs one write |
-| Stop | If `background_tasks` has anything still running (a background shell or subagent), a 45-minute background lease; otherwise the lease goes, because the turn is over |
-| Notification `idle_prompt`, StopFailure | The lease goes, unless it's a background lease (`idle_prompt` fires while background work is still running) |
+| UserPromptSubmit, PreToolUse, SubagentStart | A 15-minute lease. Skipped if it was renewed under a minute ago, so a burst of tool calls costs one write. While the session's background work is open (below), the full 120 minutes instead |
+| Stop | If `background_tasks` has anything still running (a background command, agent, monitor or any other type), the session's **background work is open**: a 120-minute background lease. Otherwise nothing is in flight and the turn is over, so the lease goes |
+| SubagentStop | Its `background_tasks` is the whole session's. With anything in flight besides the stopping agent itself (an agent ending its turn to wait on its own background command), as a Stop with background work. Otherwise as a tool call: the main session's own Stop decides |
+| Notification `idle_prompt`, StopFailure | The lease goes, unless background work is open |
 | SessionEnd | The lease goes |
+
+**Background work stays open until Claude Code says nothing is in flight** (a Stop with an empty `background_tasks`),
+the session ends, or its Claude Code process has gone; not until a timer lapses. Nothing fires while a background
+command runs silently, so the lease is an allowance: **120 minutes from the session's last event**
+(`background_lease_minutes`), renewed in full by every event while the work is open, and a lease that ran out is
+reopened as a background one by the session's next event. The lease keeps what's in flight as a count per type
+(`"tasks": {"shell": 1, "subagent": 1}`), never a command or a description. A sub-agent's events carry its parent's
+session id, so they reach the parent's lease.
 
 A crash, or a terminal closed without SessionEnd, leaves a lease that simply expires. The lease records
 Claude Code's process id, and the watcher ignores a lease whose process has gone.
@@ -98,7 +107,19 @@ says so once, in a notification; it also notifies if a check fails three times i
 `settle_minutes` (default 5) after the laptop wakes or you log on, a check that fails for a reason that passes by
 itself (a file held open by antivirus or OneDrive) is logged as "settle: held, not notified" and not counted
 (background-tools-lib's `Settle.Hold`), so waking can't raise a false alarm. Otherwise it's silent. The log is `%LOCALAPPDATA%\ai-keep-awake\ai-keep-awake.log`, with `started`, `holding`, `released`,
-`locked` and an hourly `alive`.
+`locked`, `background` and an hourly `alive`.
+
+The `background` lines say, on a change only, what a session's background work is doing:
+
+```
+background: my-project waiting on 1 agent, 1 command (allowance to 19:28)
+background: my-project finished (Stop, nothing in flight)
+released: no Claude Code session is working; my-project's allowance ran out with 1 command still listed (last event SubagentStart 17:35); idle 82 min, mains
+```
+
+The third is the one to look for: the allowance ran out with work still listed, so either the work was silent for
+longer than the allowance or Claude Code never said it had finished. (If another session was still holding the
+request, it's a `background:` line of its own.) A session that closes instead is `background: my-project ended (...)`.
 
 **Windows still decides the rest.** Closing the lid, pressing the power button or choosing Sleep still
 sleeps it: Windows ends power requests then, by design. On battery Windows ends the request about five
@@ -114,7 +135,7 @@ Two controls, for the times the hooks can't know about:
 
 | Command | What it does |
 |---|---|
-| `ai-keep-awake awake 2h` | **Keep awake now**, for a time (`30m`, `1h`, `2h`, up to `24h`): a download or a build carries on while you're at lunch. It follows **the same rules as a Claude Code session**: mains only, the 3-hour cap, and locking where Windows would. `awake off` stops it |
+| `ai-keep-awake awake 2h` | **Keep awake now**, for a time (`30m`, `1h`, `2h`, up to `24h`): a download or a build carries on while you're at lunch, or a background run that will be silent for longer than the 120-minute allowance. It follows **the same rules as a Claude Code session**: mains only, the 3-hour cap, and locking where Windows would. `awake off` stops it |
 | `ai-keep-awake pause 1h` | **Pause**: the laptop sleeps as normal for that long, even while Claude works (a train to catch, a laptop going in a bag). `pause on` pauses until `pause off`; a pause never outlives a logoff |
 
 Each turns the other off. Keep awake now is a lease of its own kind (`manual.json` in the leases folder); a pause is
@@ -138,10 +159,12 @@ its tooltip says why:
 ![The six icons at 16, 20, 24, 32 and 48 px, on a light and a dark taskbar](docs/design/icon/tray-states.png)
 
 **Click it** for a small window: what it's doing and since when, each Claude Code session (its project folder,
-working or background, until when), when it locks and why, **Keep awake now** and **Pause**, **Start at logon**
+working or what its background work is waiting on, such as "background: 1 agent, 1 command", and until when), when it locks and why, **Keep awake now** and **Pause**, **Start at logon**
 (the watcher's task and the tray, together), and links to the full status, the log and the settings file. A
 problem shows in place of the headline with the one thing to do: **Start it** (the watcher), or **Put them back**
-(the hooks, through `install --hooks-only`). **Right-click** for keeping awake and pausing, **Details** (this window: the full status and the log
+(the hooks, through `install --hooks-only`). If only some of the hooks are there (a release that added one, before
+its `install` has run), it carries on as it was and shows "Claude Code's settings have 7 of its 8 hooks" under the
+headline, with **Put them back**. **Right-click** for keeping awake and pausing, **Details** (this window: the full status and the log
 are here), and to close the icon (the watcher carries on).
 
 The window and the menus follow Windows: light or dark, your accent colour, a high contrast theme and the text
@@ -205,7 +228,7 @@ ai-keep-awake pause 1h|on|off             let the laptop sleep as normal, even w
 ai-keep-awake config                      create the settings file (if missing) and say where it is
 ai-keep-awake autostart on|off|status     the watcher's logon task and the tray's Run entry, together
 ai-keep-awake watch                       the watcher itself (what the logon task runs)
-ai-keep-awake hook busy|stop|idle|end     what the hooks run (reads the hook's JSON on stdin)
+ai-keep-awake hook busy|stop|substop|idle|end   what the hooks run (reads the hook's JSON on stdin)
 ai-keep-awake --version
 ```
 
@@ -232,8 +255,8 @@ Claude Code's permission check blocks registering them, rightly. A watcher task 
 restarted on the new programs.
 
 **`status --json`** gives the same facts as `status` for programs to read (`format` 1; times in Unix seconds):
-`hooks` (installed, events), `watcher` (running, its task), `request` (held, why, from the watcher's state file),
-`paused`, `manual`, `leases`, `power`, `lock`, `windows`, `rules`, `tray` (running, at logon) and `install`
+`hooks` (installed, events, and `missing`: the events without one), `watcher` (running, its task), `request` (held, why, from the watcher's state file),
+`paused`, `manual`, `leases` (a background one with `tasks`, the count per type, and `background_since`), `power`, `lock`, `windows`, `rules`, `tray` (running, at logon) and `install`
 (`install.json`). The text lines stay as they are, since scripts read them too.
 
 Exit codes: 0 done, 1 failed, 2 bad arguments or settings, 3 a second watcher (it doesn't start).
@@ -317,7 +340,7 @@ set `AI_KEEP_AWAKE_CONFIG`.
 ```toml
 reason = "An AI agent is working (Claude Code)"   # what powercfg /requests shows
 lease_minutes = 15                      # one prompt or tool call keeps it awake this long
-background_lease_minutes = 45           # after a turn ends with background work still running
+background_lease_minutes = 120          # while background work is open: this long after the session's last event
 unattended_hours = 3                    # stop keeping it awake after this long with no keyboard or mouse
 mains_only = true
 lock = "windows"                        # "windows", "never", or a number of minutes
@@ -345,11 +368,17 @@ while it works unless you opt it out.
 | Case | What happens |
 |---|---|
 | Several sessions at once | One lease each; held while any is live |
-| Esc mid-turn | Stop doesn't fire; `idle_prompt` clears the lease about a minute later, or it expires |
+| Esc mid-turn | Stop doesn't fire; `idle_prompt` clears the lease about a minute later, or it expires. While background work is open the lease is left alone: right if the work is still running, otherwise it runs out at the allowance |
 | A tool or model call longer than 15 minutes | Covered up to 15 minutes from the last renewal (the Bash tool's limit is 10) |
 | API error or usage limit | StopFailure clears the lease |
 | `/loop` and scheduled wake-ups | Deliberately not kept awake between wake-ups |
-| A background shell that never ends | Bounded by the 45-minute lease and the 3-hour cap |
+| A background command that never ends (a dev server, a watch) | Held for 120 minutes after the session's last event, then normal sleep; the 3-hour cap applies throughout |
+| A background run silent for over 120 minutes | The allowance runs out and the log says so (`allowance ran out with ... still listed`); the session's next event reopens it. For a run known to be that quiet, `ai-keep-awake awake <time>` first |
+| A "finished" that never arrives, or an agent that crashes | The lease runs out 120 minutes after the session's last event |
+| Background work on battery | Not held, as for any session (`mains_only`); the tray shows the hollow eye |
+| The laptop slept anyway (lid closed, Sleep) with background work open | The hold resumes at the session's next event after waking; if the allowance ran out meanwhile and the work is silent, it doesn't |
+| An older Claude Code without `background_tasks` | A Stop with no list clears the lease; a SubagentStop is a tool call |
+| The hooks were installed by an earlier release (seven events, no SubagentStop) | Everything else works as described; `status` says `missing SubagentStop` and the tray offers **Put them back** |
 | Upgrading while sessions are working | The running programs are renamed aside, not overwritten; see *What `install` changes* |
 | The first hook call after an install | Can wait a few seconds for Defender's scan; the 15-second timeout covers it |
 | A second watcher started by hand | Logs that one is already running, and exits with code 3 |

@@ -75,6 +75,8 @@ public static partial class Cli
                 ["live"] = live && alive != false,
                 ["until"] = lease.Until,
                 ["background"] = lease.Bg,
+                ["tasks"] = lease.Tasks is { } tasks ? TaskCounts(tasks) : null,
+                ["background_since"] = lease.BgSince,
                 ["event"] = lease.Event,
                 ["pid"] = lease.Pid,
                 ["pid_running"] = alive,
@@ -102,6 +104,7 @@ public static partial class Cli
                 ["events"] = Strings(events),
                 ["file"] = config.ClaudeSettings,
                 ["old_events"] = Strings(old),
+                ["missing"] = Strings(events.Count > 0 ? Install.Missing(events) : []),
             },
             ["programs"] = new JsonObject
             {
@@ -185,6 +188,14 @@ public static partial class Cli
         var result = new JsonObject();
         foreach (var name in new[] { "state", "last_run", "last_result", "next_run", "command" })
             result[name] = task.TryGetValue(name, out var value) ? value : null;
+        return result;
+    }
+
+    private static JsonObject TaskCounts(IReadOnlyDictionary<string, long> tasks)
+    {
+        var result = new JsonObject();
+        foreach (var (type, count) in tasks.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+            result[type] = count;
         return result;
     }
 

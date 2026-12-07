@@ -12,7 +12,7 @@ public sealed class ConfigError(string message) : Exception(message);
 ///
 ///     reason = "An AI agent is working (Claude Code)"   # what `powercfg /requests` shows while the laptop is kept awake
 ///     lease_minutes = 15                      # how long one prompt or tool call keeps it awake
-///     background_lease_minutes = 45           # after a turn ends with background work still running
+///     background_lease_minutes = 120          # while background work is open: this long after the session's last event
 ///     unattended_hours = 3                    # stop keeping it awake after this long with no keyboard or mouse
 ///     mains_only = true                       # only on mains power (Windows ends the request on battery anyway)
 ///     lock = "windows"                        # "windows": lock where Windows would have locked; "never"; or minutes
@@ -36,7 +36,7 @@ public sealed class Config
         # ai-keep-awake settings. Every line is optional; these are the defaults. See the README.
         # reason = "An AI agent is working (Claude Code)"
         # lease_minutes = 15
-        # background_lease_minutes = 45
+        # background_lease_minutes = 120   # while background work is open: this long after the session's last event
         # unattended_hours = 3
         # mains_only = true
         # lock = "windows"            # or "never", or a number of minutes
@@ -77,7 +77,7 @@ public sealed class Config
     public Func<string, string?> Env { get; }
     public string Reason { get; set; } = DefaultReason;
     public double LeaseMinutes { get; set; } = 15;
-    public double BackgroundLeaseMinutes { get; set; } = 45;
+    public double BackgroundLeaseMinutes { get; set; } = 120;
     public double UnattendedHours { get; set; } = 3;
     public bool MainsOnly { get; set; } = true;
 

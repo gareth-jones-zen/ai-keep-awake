@@ -44,6 +44,37 @@ public class InstallTests : Temp
     }
 
     [Fact]
+    public void There_are_eight_events_with_SubagentStop_as_substop()
+    {
+        Assert.Equal(8, Install.Events.Length);
+        Assert.Contains(("SubagentStop", null, "substop"), Install.Events);
+        DoInstall();
+        var ours = ReadBack()["hooks"]!["SubagentStop"]![0]!["hooks"]![0]!;
+        Assert.Equal(["hook", "substop"], ours["args"]!.AsArray().Select(a => a!.GetValue<string>()));
+    }
+
+    [Fact]
+    public void An_upgrade_from_seven_events_adds_one_and_duplicates_none()
+    {
+        // As 1.4.2 left the file: its seven hooks, no SubagentStop.
+        var seven = Install.WithOurs(original, config);
+        seven["hooks"]!.AsObject().Remove("SubagentStop");
+        File.WriteAllText(settings, Install.Render(seven));
+        Assert.Equal(7, Install.Installed(settings).Count);
+        Assert.Equal(["SubagentStop"], Install.Missing(Install.Installed(settings)));
+
+        Assert.True(DoInstall().Changed);
+        Assert.Equal(8, Install.Installed(settings).Count);
+        Assert.Empty(Install.Missing(Install.Installed(settings)));
+        var hooks = ReadBack()["hooks"]!.AsObject();
+        foreach (var (name, _, _) in Install.Events)
+            Assert.Equal(1, hooks[name]!.AsArray().SelectMany(group => group!["hooks"]!.AsArray()).Count(Install.IsNew));
+        Assert.Equal(2, hooks["Stop"]!.AsArray().Count);         // the other tool's, and ours once
+        Assert.Equal(2, hooks["PreToolUse"]!.AsArray().Count);
+        Assert.False(DoInstall().Changed);
+    }
+
+    [Fact]
     public void Install_backs_up_first()
     {
         var before = File.ReadAllBytes(settings);
@@ -163,7 +194,7 @@ public class InstallTests : Temp
         Assert.True(report.Changed);
         var data = ReadBack();
         Assert.Equal("sonnet", data["model"]!.GetValue<string>());   // their write survived
-        Assert.Equal(7, Install.Installed(settings).Count);           // and ours went in on top of it
+        Assert.Equal(8, Install.Installed(settings).Count);           // and ours went in on top of it
         Assert.Single(Backups());                                      // the backup of the first read was dropped
         Assert.Contains("sonnet", File.ReadAllText(report.Backup!));
         Assert.Empty(Directory.GetFiles(Folder, "*.tmp"));
@@ -220,7 +251,7 @@ public class InstallTests : Temp
         }
         var report = DoInstall();
         Assert.NotNull(new FileInfo(settings).LinkTarget);                 // still a link
-        Assert.Equal(7, Install.Installed(real).Count);                    // and the file it points at has the hooks
+        Assert.Equal(8, Install.Installed(real).Count);                    // and the file it points at has the hooks
         Assert.Equal(Path.GetDirectoryName(settings), Path.GetDirectoryName(report.Backup));   // backup beside the link
         Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(real)!, "*.tmp"));
     }
@@ -273,7 +304,7 @@ public class InstallTests : Temp
         var text = File.ReadAllText(settings);
         Assert.DoesNotContain("claude_keep_awake", text);
         Assert.Empty(Install.Installed(settings, old: true));
-        Assert.Equal(7, Install.Installed(settings).Count);
+        Assert.Equal(8, Install.Installed(settings).Count);
         var stops = ReadBack()["hooks"]!["Stop"]!.AsArray();
         Assert.Equal(2, stops.Count);    // the other tool's, then ours: the old one is gone, not kept beside it
         Assert.True(PyJson.Equal(original["hooks"]!["Stop"]![0], stops[0]));

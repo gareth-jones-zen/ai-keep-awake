@@ -111,7 +111,11 @@ public class CliControlTests : Temp
         var leases = Path.Combine(Folder, "Local", "ai-keep-awake", "leases");
         Directory.CreateDirectory(leases);
         File.WriteAllText(Path.Combine(leases, "abc.json"),
-            $"{{\"until\": {Py.Repr(Now + 900)}, \"bg\": true, \"pid\": null, \"cwd\": \"C:\\\\work\\\\proj\", \"event\": \"Stop\"}}");
+            $"{{\"until\": {Py.Repr(Now + 900)}, \"bg\": true, \"pid\": null, \"cwd\": \"C:\\\\work\\\\proj\", \"event\": \"Stop\", "
+            + $"\"tasks\": {{\"shell\": 1, \"subagent\": 2}}, \"bg_since\": {Py.Repr(Now - 60)}}}");
+        Assert.Equal(0, Run("status"));
+        Assert.Contains(" (background: 2 agents, 1 command), last Stop, ", output.ToString());
+        output.GetStringBuilder().Clear();
         Assert.Equal(0, Run("awake", "1h"));
         Assert.Equal(0, Run("status", "--json"));
         var status = JsonNode.Parse(output.ToString())!.AsObject();
@@ -128,6 +132,8 @@ public class CliControlTests : Temp
         Assert.Equal("abc", lease["session"]!.GetValue<string>());
         Assert.True(lease["live"]!.GetValue<bool>());
         Assert.True(lease["background"]!.GetValue<bool>());
+        Assert.Equal("{\"shell\":1,\"subagent\":2}", lease["tasks"]!.ToJsonString());
+        Assert.Equal(Now - 60, lease["background_since"]!.GetValue<double>());
         Assert.Equal(@"C:\work\proj", lease["cwd"]!.GetValue<string>());
         Assert.Equal(300, status["lock"]!["after"]!.GetValue<double>());
         Assert.True(status["power"]!["mains"]!.GetValue<bool>());
@@ -139,7 +145,8 @@ public class CliControlTests : Temp
         Assert.Equal(0, Run("status", "--json"));
         status = JsonNode.Parse(output.ToString())!.AsObject();
         Assert.True(status["hooks"]!["installed"]!.GetValue<bool>());
-        Assert.Equal(7, status["hooks"]!["events"]!.AsArray().Count);
+        Assert.Equal(8, status["hooks"]!["events"]!.AsArray().Count);
+        Assert.Empty(status["hooks"]!["missing"]!.AsArray());
         Assert.True(status["programs"]!["installed"]!.GetValue<bool>());
     }
 
