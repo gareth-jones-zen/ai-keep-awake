@@ -82,19 +82,33 @@ session in `%LOCALAPPDATA%\ai-keep-awake\leases\`:
 
 | Hook | What it does |
 |---|---|
-| UserPromptSubmit, PreToolUse, SubagentStart | A 15-minute lease. Skipped if it was renewed under a minute ago, so a burst of tool calls costs one write. While the session's background work is open (below), the full 120 minutes instead |
-| Stop | If `background_tasks` has anything still running (a background command, agent, monitor or any other type), the session's **background work is open**: a 120-minute background lease. Otherwise nothing is in flight and the turn is over, so the lease goes |
-| SubagentStop | Its `background_tasks` is the whole session's. With anything in flight besides the stopping agent itself (an agent ending its turn to wait on its own background command), as a Stop with background work. Otherwise as a tool call: the main session's own Stop decides |
+| UserPromptSubmit, PreToolUse, SubagentStart | A 15-minute lease. Skipped if it was renewed under a minute ago, so a burst of tool calls costs one write. While the session's background work is open (below), the full 120 minutes instead; and a prompt that is a task notification reporting listed work finished takes it off the list (below) |
+| Stop | If `background_tasks` has anything still running (a background command, agent, monitor or any other type, but not a monitor an MCP server runs: below), the session's **background work is open**: a 120-minute background lease. Otherwise nothing is in flight and the turn is over, so the lease goes |
+| SubagentStop | Its `background_tasks` is the whole session's. With anything in flight besides the stopping agent itself (an agent ending its turn to wait on its own background command), as a Stop with background work. Otherwise nothing is in flight: open background work is over, and the lease is an ordinary 15-minute one, as for a tool call (the main session's own Stop decides) |
 | Notification `idle_prompt`, StopFailure | The lease goes, unless background work is open |
 | SessionEnd | The lease goes |
 
-**Background work stays open until Claude Code says nothing is in flight** (a Stop with an empty `background_tasks`),
-the session ends, or its Claude Code process has gone; not until a timer lapses. Nothing fires while a background
-command runs silently, so the lease is an allowance: **120 minutes from the session's last event**
-(`background_lease_minutes`), renewed in full by every event while the work is open, and a lease that ran out is
-reopened as a background one by the session's next event. The lease keeps what's in flight as a count per type
-(`"tasks": {"shell": 1, "subagent": 1}`), never a command or a description. A sub-agent's events carry its parent's
-session id, so they reach the parent's lease.
+**Background work stays open until Claude Code says nothing is in flight**, the session ends, or its Claude Code
+process has gone; not until a timer lapses. Nothing fires while a background command runs silently, so the lease is
+an allowance: **120 minutes from the session's last event** (`background_lease_minutes`), renewed in full by every
+event while the work is open, and a lease that ran out is reopened as a background one by the session's next event.
+The lease keeps what's in flight as a count per type (`"tasks": {"shell": 1, "subagent": 1}`) and the type of each
+by Claude Code's task id (`"ids": {"b8t42mfgi": "shell"}`), never a command or a description. A sub-agent's events
+carry its parent's session id, so they reach the parent's lease.
+
+What clears each kind:
+
+| In flight | What says it has finished |
+|---|---|
+| Anything | The next Stop, or SubagentStop, whose `background_tasks` no longer lists it: Claude Code's own list for the whole session. A SubagentStop fires for Claude Code's own agents too (a compaction, a recap, a prompt suggestion), so a session sitting idle still gets a fresh list now and then |
+| A background command (`run_in_background`, or a command moved to the background) | Its task notification, `<status>completed</status>` (or failed, killed), the prompt of the turn it starts |
+| A background agent | Its task notification (completed or failed: an agent that hit an API error or the usage limit fails, and is listed no more), or its hand-back, `<agent-message from="...">` with `[Subagent hand-back]` |
+| A monitor (the Monitor tool) | Its task notification when the stream ends (its events in between carry no status and change nothing) |
+| A monitor an MCP server runs (`server` in its entry), such as the comment watch Claude Code keeps on an artifact the session published | Never counted: it's open until the session ends, and it waits on other people rather than doing work on this computer |
+
+The notifications matter when the turn they start ends in an API error: that's a StopFailure, not a Stop, so no
+fresh list comes. A command whose notification is still queued (Claude Code holds them after an API error until the
+next prompt) is listed until the next fresh list, or the allowance runs out.
 
 A crash, or a terminal closed without SessionEnd, leaves a lease that simply expires. The lease records
 Claude Code's process id, and the watcher ignores a lease whose process has gone.
@@ -114,6 +128,7 @@ The `background` lines say, on a change only, what a session's background work i
 ```
 background: my-project waiting on 1 agent, 1 command (allowance to 19:28)
 background: my-project finished (Stop, nothing in flight)
+background: my-project finished (SubagentStop, nothing in flight)
 released: no Claude Code session is working; my-project's allowance ran out with 1 command still listed (last event SubagentStart 17:35); idle 82 min, mains
 ```
 
@@ -370,14 +385,17 @@ while it works unless you opt it out.
 | Several sessions at once | One lease each; held while any is live |
 | Esc mid-turn | Stop doesn't fire; `idle_prompt` clears the lease about a minute later, or it expires. While background work is open the lease is left alone: right if the work is still running, otherwise it runs out at the allowance |
 | A tool or model call longer than 15 minutes | Covered up to 15 minutes from the last renewal (the Bash tool's limit is 10) |
-| API error or usage limit | StopFailure clears the lease |
+| API error or usage limit | StopFailure clears the lease, unless background work is open. Agents that fail with it report so in their notifications and come off the list; a recap's or compaction's SubagentStop with nothing listed closes the rest |
 | `/loop` and scheduled wake-ups | Deliberately not kept awake between wake-ups |
 | A background command that never ends (a dev server, a watch) | Held for 120 minutes after the session's last event, then normal sleep; the 3-hour cap applies throughout |
 | A background run silent for over 120 minutes | The allowance runs out and the log says so (`allowance ran out with ... still listed`); the session's next event reopens it. For a run known to be that quiet, `ai-keep-awake awake <time>` first |
 | A "finished" that never arrives, or an agent that crashes | The lease runs out 120 minutes after the session's last event |
+| A tool call that hangs (a command that never returns, in the main session or an agent) | Claude Code lists it as running, so it's held as work in flight: the allowance and the 3-hour cap bound it |
+| An artifact published from the session (Claude Code then watches it for comments) | The watch isn't counted, so the session isn't kept "background" for it |
 | Background work on battery | Not held, as for any session (`mains_only`); the tray shows the hollow eye |
 | The laptop slept anyway (lid closed, Sleep) with background work open | The hold resumes at the session's next event after waking; if the allowance ran out meanwhile and the work is silent, it doesn't |
-| An older Claude Code without `background_tasks` | A Stop with no list clears the lease; a SubagentStop is a tool call |
+| An older Claude Code without `background_tasks` | A Stop with no list clears the lease; a SubagentStop with no list is a tool call, and leaves open background work open |
+| A lease written by 1.5.0 or 1.5.1 (no `ids`) | Works as before; a notification can't take anything off it until the session's next Stop or SubagentStop writes the ids |
 | The hooks were installed by an earlier release (seven events, no SubagentStop) | Everything else works as described; `status` says `missing SubagentStop` and the tray offers **Put them back** |
 | Upgrading while sessions are working | The running programs are renamed aside, not overwritten; see *What `install` changes* |
 | The first hook call after an install | Can wait a few seconds for Defender's scan; the 15-second timeout covers it |

@@ -21,14 +21,18 @@ namespace AiKeepAwake;
 ///              Otherwise nothing is in flight and the turn is over, so the lease goes.
 ///     substop  SubagentStop: its background_tasks is the whole session's. With anything in flight besides the
 ///              stopping agent itself, as a stop with background work; otherwise as busy (the main session's own
-///              Stop decides, or a foreground sub-agent finishing would clear the lease of a turn still working).
+///              Stop decides, or a foreground sub-agent finishing would clear the lease of a turn still working),
+///              except that open background work is over: the lease becomes an ordinary one.
 ///     idle     Notification idle_prompt and StopFailure: the lease goes, unless background work is open.
 ///     end      SessionEnd: the lease goes.
 ///
 /// A session's background work stays open, "bg": true, until Claude Code says nothing is in flight (a Stop with an
-/// empty list) or the session ends, not until the lease lapses: a long, silent background command fires no hook at
-/// all, so a lease that had lapsed is reopened as a background one by the session's next event. The lease's
-/// "tasks" is a count per type ({"shell": 1, "subagent": 1}), never a command or a description.
+/// empty list, or a SubagentStop with nothing but the stopping agent), the task notifications reaching the session
+/// report the last of the listed tasks finished, or the session ends; not until the lease lapses: a long, silent
+/// background command fires no hook at all, so a lease that had lapsed is reopened as a background one by the
+/// session's next event. The lease's "tasks" is a count per type ({"shell": 1, "subagent": 1}), and "ids" the type
+/// of each listed task by Claude Code's task id, never a command or a description. A monitor an MCP server runs
+/// (such as the comment watch on a published artifact, open until the session ends) isn't counted.
 ///
 /// Rules for a hook, all kept here: it always exits 0, prints nothing (Claude Code reads a hook's stdout as
 /// context or a decision), never waits on anything, and never reads the settings file (so it starts fast).
@@ -73,17 +77,30 @@ public static class Hook
         return (action, folder, lease, bgLease);
     }
 
+    /// <summary>The most task ids a lease keeps (beyond that, a task is still counted, just not by id).</summary>
+    public const int MaxIds = 200;
+
     /// <summary>Whether Stop's (or SubagentStop's) background_tasks still has anything working, leaving out the
     /// task whose id is except (the stopping agent's own entry at a SubagentStop).</summary>
     public static bool InFlight(JsonNode? tasks, string? except = null) => Counts(tasks, except).Count > 0;
 
     /// <summary>What background_tasks has in flight, as a count per type. The docs show only "running", so anything
     /// not plainly finished counts. Only the type is kept: never the command or the description.</summary>
-    public static SortedDictionary<string, long> Counts(JsonNode? tasks, string? except = null)
+    public static SortedDictionary<string, long> Counts(JsonNode? tasks, string? except = null) =>
+        Entries(tasks, except).Counts;
+
+    /// <summary>What background_tasks has in flight: a count per type, and the type of each task that has an id
+    /// (cut down by SafeId), so a task notification naming one can take it off. Left out: anything plainly finished,
+    /// the task whose id is except, and a monitor an MCP server runs (one with a "server": the comment watch Claude
+    /// Code keeps on an artifact the session published, open until the session ends, is one), which waits on
+    /// someone else rather than doing work on this computer.</summary>
+    public static (SortedDictionary<string, long> Counts, SortedDictionary<string, string> Ids) Entries(JsonNode? tasks,
+        string? except = null)
     {
         var counts = new SortedDictionary<string, long>(StringComparer.Ordinal);
+        var ids = new SortedDictionary<string, string>(StringComparer.Ordinal);
         if (tasks is not JsonArray list)
-            return counts;
+            return (counts, ids);
         foreach (var task in list)
         {
             var type = "task";
@@ -91,13 +108,81 @@ public static class Hook
             {
                 if (Done.Contains(item.TryGetPropertyValue("status", out var status) ? Py.Str(status).ToLowerInvariant() : "running"))
                     continue;
-                if (!string.IsNullOrEmpty(except) && Text(item["id"]) == except)
+                var id = Text(item["id"]);
+                if (!string.IsNullOrEmpty(except) && id == except)
                     continue;
                 type = BackgroundTasks.TypeName(item["type"]);
+                if (type == "monitor" && !string.IsNullOrWhiteSpace(Text(item["server"])))
+                    continue;
+                if (SafeId(id) is { } safe && ids.Count < MaxIds)
+                    ids[safe] = type;
             }
             counts[type] = counts.GetValueOrDefault(type) + 1;
         }
-        return counts;
+        return (counts, ids);
+    }
+
+    /// <summary>A task id as the lease keeps it: letters, digits, '-' and '_' only, at most 64 characters (Claude
+    /// Code's are short random ones, such as "b8t42mfgi" or "a60dedce3c56ef749"); null if there's none, or if it
+    /// had anything else in it, so it couldn't match a notification's id anyway.</summary>
+    public static string? SafeId(string? id)
+    {
+        if (string.IsNullOrEmpty(id) || id.Length > 64)
+            return null;
+        foreach (var c in id)
+        {
+            if (!(char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+                return null;
+        }
+        return id;
+    }
+
+    /// <summary>The ids of tasks a prompt reports finished: each &lt;task-notification&gt; with a &lt;task-id&gt; and
+    /// a finished &lt;status&gt; (a command, agent or monitor ending; a monitor's own events carry no status and
+    /// don't count), and each &lt;agent-message from="ID"&gt; that is an agent's hand-back (its final report).
+    /// Claude Code delivers these as the prompt of the turn they start, so UserPromptSubmit carries them.</summary>
+    public static HashSet<string> Finished(JsonNode? prompt)
+    {
+        var finished = new HashSet<string>(StringComparer.Ordinal);
+        if (Text(prompt) is not { Length: > 0 } text)
+            return finished;
+        foreach (var block in Blocks(text, "<task-notification>", "</task-notification>"))
+        {
+            var status = Between(block, "<status>", "</status>")?.Trim().ToLowerInvariant();
+            if (status is not null && Done.Contains(status) && SafeId(Between(block, "<task-id>", "</task-id>")?.Trim()) is { } id)
+                finished.Add(id);
+        }
+        foreach (var block in Blocks(text, "<agent-message from=\"", "</agent-message>"))
+        {
+            var close = block.IndexOf('"');
+            if (close > 0 && block.Contains("[Subagent hand-back]", StringComparison.Ordinal)
+                && SafeId(block[..close]) is { } id)
+                finished.Add(id);
+        }
+        return finished;
+    }
+
+    private static IEnumerable<string> Blocks(string text, string open, string close)
+    {
+        for (var at = text.IndexOf(open, StringComparison.Ordinal); at >= 0; at = text.IndexOf(open, at, StringComparison.Ordinal))
+        {
+            at += open.Length;
+            var end = text.IndexOf(close, at, StringComparison.Ordinal);
+            yield return end < 0 ? text[at..] : text[at..end];
+            if (end < 0)
+                yield break;
+            at = end + close.Length;
+        }
+    }
+
+    private static string? Between(string text, string open, string close)
+    {
+        var at = text.IndexOf(open, StringComparison.Ordinal);
+        if (at < 0)
+            return null;
+        at += open.Length;
+        var end = text.IndexOf(close, at, StringComparison.Ordinal);
+        return end < 0 ? null : text[at..end];
     }
 
     private static string? Text(JsonNode? node) =>
@@ -140,19 +225,62 @@ public static class Hook
         // or the session's end: a lease that has lapsed meanwhile is still a background one.
         var oldBg = old.TryGetPropertyValue("bg", out var bgNode) && Py.Truthy(bgNode);
 
-        SortedDictionary<string, long>? inFlight = action switch
+        (SortedDictionary<string, long> Counts, SortedDictionary<string, string> Ids)? inFlight = action switch
         {
-            "stop" => Counts(data["background_tasks"]),
-            "substop" => Counts(data["background_tasks"], Text(data["agent_id"])),
+            "stop" => Entries(data["background_tasks"]),
+            "substop" => Entries(data["background_tasks"], Text(data["agent_id"])),
             _ => null,
         };
-        if (action == "substop" && inFlight!.Count == 0)
-            action = "busy";   // nothing but the stopping agent itself: the main session's own Stop decides
+        var closing = false;
+        if (action == "substop" && inFlight!.Value.Counts.Count == 0)
+        {
+            // Nothing in flight but the stopping agent itself. With the list there, it's Claude Code's word for the
+            // whole session, so open background work is over (SubagentStop also fires for Claude Code's own agents,
+            // a compaction or a recap, while the session sits idle: it used to renew a stale list for two hours).
+            // The lease stays as an ordinary one: a turn may still be working, and its own Stop decides.
+            closing = oldBg && data["background_tasks"] is JsonArray;
+            action = "busy";
+        }
+
+        // A task notification (the prompt of the turn it starts) taking the last of the listed work off closes it
+        // too: when that turn ends in an API error there's a StopFailure, not a Stop, to say so.
+        JsonObject? left = null;
+        if (action == "busy" && oldBg && !closing && old["ids"] is JsonObject oldIds && Finished(data["prompt"]) is { Count: > 0 } finished)
+        {
+            var remaining = (old["tasks"] as JsonObject)?.DeepClone() as JsonObject ?? [];
+            var ids = (JsonObject)oldIds.DeepClone();
+            foreach (var done in finished)
+            {
+                if (!ids.TryGetPropertyValue(done, out var typeNode))
+                    continue;
+                ids.Remove(done);
+                var type = Text(typeNode) ?? "task";
+                var count = remaining[type] is JsonValue value && value.GetValueKind() == JsonValueKind.Number ? Py.Int(value) - 1 : 0;
+                if (count > 0)
+                    remaining[type] = PyJson.Int(count);
+                else
+                    remaining.Remove(type);
+            }
+            if (ids.Count != oldIds.Count)
+            {
+                if (remaining.Count == 0)
+                    closing = true;
+                else
+                    left = new JsonObject { ["tasks"] = remaining, ["ids"] = ids };
+            }
+        }
 
         double until;
         bool bg;
-        JsonNode? tasks = null, bgSince = null;
-        if (action == "busy")
+        JsonNode? tasks = null, bgSince = null, taskIds = null;
+        if (closing)
+            (until, bg) = (time + lease, false);   // an ordinary lease from now, as for any activity
+        else if (left is not null)
+        {
+            (until, bg) = (Math.Max(time + Math.Max(bgLease, lease), oldUntil), true);
+            (tasks, taskIds, bgSince) = (left["tasks"], left["ids"], old["bg_since"]);
+        }
+        else if (action == "busy")
         {
             // Activity. While background work is open it renews the full background allowance (a background
             // subagent's own tool calls land here too, and a silent command may be many minutes from its next
@@ -162,15 +290,18 @@ public static class Hook
                 return "skipped";   // renewed under a minute ago
             (until, bg) = (Math.Max(time + length, oldBg ? oldUntil : 0), oldBg);
             if (oldBg)
-                (tasks, bgSince) = (old["tasks"] as JsonObject, old["bg_since"]);
+                (tasks, taskIds, bgSince) = (old["tasks"] as JsonObject, old["ids"] as JsonObject, old["bg_since"]);
         }
-        else if (action is "stop" or "substop" && inFlight!.Count > 0)
+        else if (action is "stop" or "substop" && inFlight!.Value.Counts.Count > 0)
         {
             (until, bg) = (Math.Max(time + bgLease, oldBg ? oldUntil : 0), true);
             var counts = new JsonObject();
-            foreach (var (type, count) in inFlight)
+            foreach (var (type, count) in inFlight.Value.Counts)
                 counts[type] = PyJson.Int(count);
-            (tasks, bgSince) = (counts, oldBg ? old["bg_since"] : null);
+            var ids = new JsonObject();
+            foreach (var (taskId, type) in inFlight.Value.Ids)
+                ids[taskId] = type;
+            (tasks, taskIds, bgSince) = (counts, ids, oldBg ? old["bg_since"] : null);
         }
         else if (action == "idle" && oldBg)
             return "kept";
@@ -208,6 +339,8 @@ public static class Hook
             record["tasks"] = tasks?.DeepClone() ?? new JsonObject();
             record["bg_since"] = bgSince is JsonValue since && since.GetValueKind() == JsonValueKind.Number
                 ? since.DeepClone() : PyJson.Float(time);
+            if (taskIds is JsonObject { Count: > 0 })
+                record["ids"] = taskIds.DeepClone();
         }
         Directory.CreateDirectory(folder);
         var temp = $"{path}.{Environment.ProcessId}.tmp";

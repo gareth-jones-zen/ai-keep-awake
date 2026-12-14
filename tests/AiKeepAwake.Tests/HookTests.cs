@@ -295,10 +295,11 @@ public class HookTests : Temp
 
         t += 5 * minute;                                                // the agent hands back: nothing else in flight
         RunHook("substop", SubagentStopAlone, t);
-        AssertHeldAsBackground(t);
+        Assert.Single(Leases.Live(LeasesDir, t, checkPid: false));      // held, as an ordinary lease: the work is over
+        Assert.False(LeaseFile()!["bg"]!.GetValue<bool>());
         t += 2;                                                         // its notification starts a turn in the main session
         RunHook("busy", Event("UserPromptSubmit"), t);
-        AssertHeldAsBackground(t);
+        Assert.Single(Leases.Live(LeasesDir, t, checkPid: false));
         Assert.Equal("cleared", RunHook("stop", StopWithNothing, t + 20));
         Assert.Null(LeaseFile());
     }
@@ -322,8 +323,11 @@ public class HookTests : Temp
         var text = File.ReadAllText(Path.Combine(LeasesDir, "s1.json"));
         Assert.Equal("{\"until\": 1800007200.0, \"bg\": true, \"pid\": 42, \"cwd\": \"C:\\\\work\\\\my-right-hand\", "
                      + "\"event\": \"SubagentStop\", \"at\": 1800000000.0, \"agent\": \"claude-code\", "
-                     + "\"tasks\": {\"monitor\": 1, \"shell\": 1}, \"bg_since\": 1800000000.0}", text);
-        foreach (var kept in new[] { "bench", "secret", "Transcribe", "results.json", "general-purpose", "shell-01" })
+                     + "\"tasks\": {\"monitor\": 1, \"shell\": 1}, \"bg_since\": 1800000000.0, "
+                     + "\"ids\": {\"monitor-01\": \"monitor\", \"shell-01\": \"shell\"}}", text);
+        // Claude Code's task ids are kept (short random names, so a notification can take its task off), and the
+        // types; never a command, a description or an agent's type.
+        foreach (var kept in new[] { "bench", "secret", "Transcribe", "results.json", "general-purpose", "agent-01" })
             Assert.DoesNotContain(kept, text);
 
         // A type is only ever a short name: whatever else arrives in it is cut down to one.
@@ -367,13 +371,30 @@ public class HookTests : Temp
     }
 
     [Fact]
-    public void A_subagent_stop_with_nothing_else_leaves_open_background_work_open()
+    public void A_subagent_stop_with_nothing_else_in_flight_closes_background_work_but_keeps_the_lease()
+    {
+        // Its list is the whole session's: with nothing in it but the stopping agent, nothing is in flight. The
+        // lease stays as an ordinary one (a turn may still be working, and its own Stop decides), not as a
+        // background one renewed for two hours.
+        RunHook("stop", StopWithAgent);
+        Assert.Equal("wrote", RunHook("substop", SubagentStopAlone, Now + 600));
+        var lease = LeaseFile()!;
+        Assert.False(lease["bg"]!.GetValue<bool>());
+        Assert.Equal(Now + 600 + 900, lease["until"]!.GetValue<double>());
+        Assert.False(lease.ContainsKey("tasks"));
+        Assert.Equal("SubagentStop", lease["event"]!.GetValue<string>());
+        Assert.Equal("cleared", RunHook("idle", Event("Notification"), Now + 660));   // idle_prompt, as for any turn
+    }
+
+    [Fact]
+    public void A_subagent_stop_without_a_list_leaves_open_background_work_open()
     {
         RunHook("stop", StopWithAgent);
-        Assert.Equal("wrote", RunHook("substop", SubagentStopAlone, Now + 600));     // the main session's own Stop decides
+        Assert.Equal("wrote", RunHook("substop", Event("SubagentStop", "agent-02"), Now + 600));   // an older Claude Code
         var lease = LeaseFile()!;
         Assert.True(lease["bg"]!.GetValue<bool>());
         Assert.Equal(Now + 600 + 7200, lease["until"]!.GetValue<double>());
+        Assert.Equal("{\"subagent\":1}", lease["tasks"]!.ToJsonString());
     }
 
     [Fact]
@@ -429,6 +450,239 @@ public class HookTests : Temp
         var text = File.ReadAllText(Path.Combine(LeasesDir, "s1.json"));
         Assert.Equal("{\"until\": 1800000900.0, \"bg\": false, \"pid\": 42, \"cwd\": \"C:\\\\work\", \"event\": \"X\", "
                      + "\"at\": 1800000000.0, \"agent\": \"claude-code\"}", text);
+    }
+
+    // ---- Background work that ended without a Stop to say so (7 to 14 Dec 2026: six allowances ran out with
+    // work still listed hours after it had finished). Replayed from the log and the sessions' transcripts, with the
+    // shapes Claude Code 2.1.346 sent (captured 14 Dec 2026); ids, names and wording replaced.
+
+    private static JsonObject Task(string id, string type, string status = "running")
+    {
+        var task = new JsonObject { ["id"] = id, ["type"] = type, ["status"] = status, ["description"] = $"Work {id}" };
+        if (type == "shell")
+            task["command"] = $"run-{id}.exe --quiet";
+        if (type == "subagent")
+            task["agent_type"] = "general-purpose";
+        return task;
+    }
+
+    private static JsonObject ListEvent(string name, string? agent, params JsonObject[] tasks)
+    {
+        var data = Event(name, agent);
+        var list = new JsonArray();
+        foreach (var task in tasks)
+            list.Add((JsonNode)task);
+        data["background_tasks"] = list;
+        return data;
+    }
+
+    /// <summary>The prompt of the turn a task notification starts, as Claude Code writes it.</summary>
+    private static JsonObject Notified(string id, string? status, string summary = "Background command \"Run it\" completed (exit code 0)")
+    {
+        var data = Event("UserPromptSubmit");
+        data["prompt"] = status is null
+            ? $"<task-notification>\n<task-id>{id}</task-id>\n<summary>Monitor event: \"ticks\"</summary>\n<event>tick 1</event>\n</task-notification>"
+            : $"<task-notification>\n<task-id>{id}</task-id>\n<tool-use-id>toolu_01Example</tool-use-id>\n"
+              + $"<output-file>C:\\Temp\\claude\\tasks\\{id}.output</output-file>\n<status>{status}</status>\n<summary>{summary}</summary>\n"
+              + "<note>A task-notification fires each time this agent stops with no live background children of its own.</note>\n</task-notification>";
+        return data;
+    }
+
+    /// <summary>A background agent's final report, delivered to the main session.</summary>
+    private static JsonObject HandBack(string id)
+    {
+        var data = Event("UserPromptSubmit");
+        data["prompt"] = $"<agent-message from=\"{id}\">\n[Subagent hand-back] The text below is the final report of a subagent "
+                         + "this session delegated to.\n  OK\n</agent-message>";
+        return data;
+    }
+
+    private static JsonObject Failure(string error)
+    {
+        var data = Event("StopFailure");
+        data["error"] = error;
+        return data;
+    }
+
+    private string TasksText() => LeaseFile()!["tasks"]!.ToJsonString();
+
+    [Fact]
+    public void A_network_outage_the_failed_agents_and_a_recap_close_background_work()
+    {
+        // 7 Dec 2026, 21:19 to 21:32: six background agents and two commands listed; the network went; each agent
+        // failed ("Can't reach the API server") and its notification started a turn that itself ended in an API
+        // error (StopFailure, not Stop); the commands finished but their notifications stayed queued. At 21:32
+        // Claude Code's recap agent stopped with an empty list, which 1.5.1 took as activity: it kept the stale
+        // list and renewed two hours, and the next morning's log said "allowance ran out with 6 agents, 2 commands".
+        const double minute = 60;
+        var agents = new[] { "a0f1", "a0f2", "a0f3", "a0f4", "a0f5", "a0f6" };
+        var t = Now;
+        RunHook("stop", ListEvent("Stop", null, [.. agents.Select(id => Task(id, "subagent")), Task("b0c1", "shell"), Task("b0c2", "shell")]), t);
+        Assert.Equal("{\"shell\":2,\"subagent\":6}", TasksText());
+
+        t += 4 * minute;                                                // the first agent's failure notification
+        RunHook("busy", Notified("a0f1", "failed", "Agent \"Five repos\" failed: Agent terminated early due to an API error"), t);
+        Assert.Equal("{\"shell\":2,\"subagent\":5}", TasksText());
+        Assert.Equal("kept", RunHook("idle", Failure("server_error"), t + 3));   // the turn ends in an API error
+
+        t += 3 * minute;                                                // the other five, in one turn
+        foreach (var id in agents.Skip(1))
+            RunHook("busy", Notified(id, "failed", "Agent \"Design\" failed: Agent terminated early due to an API error"), t++);
+        Assert.Equal("{\"shell\":2}", TasksText());                     // the commands' notifications never came
+        Assert.True(LeaseFile()!["bg"]!.GetValue<bool>());
+        Assert.Equal("kept", RunHook("idle", Failure("server_error"), t));
+
+        t += 6 * minute;                                                // 21:32 the recap agent stops: nothing in flight
+        Assert.Equal("wrote", RunHook("substop", ListEvent("SubagentStop", "a9e1"), t));
+        var lease = LeaseFile()!;
+        Assert.False(lease["bg"]!.GetValue<bool>());
+        Assert.Equal(t + 900, lease["until"]!.GetValue<double>());
+        Assert.Empty(Leases.Live(LeasesDir, t + 901, checkPid: false)); // free to sleep 15 minutes on, not two hours
+    }
+
+    [Fact]
+    public void The_usage_limit_failed_agents_come_off_and_the_allowance_bounds_the_rest()
+    {
+        // 7 Dec 2026, 17:25 to 17:30: ten background agents and one command listed; the five-hour limit was hit;
+        // every agent failed and its notification reached the session (the last event, UserPromptSubmit 17:30),
+        // each turn ending in StopFailure. The command finished meanwhile, but its notification stayed queued and
+        // no hook fired again until 20:53: nothing says it finished, so the allowance is what bounds it.
+        var agents = Enumerable.Range(1, 10).Select(i => $"a1{i:x2}").ToArray();
+        var t = Now;
+        RunHook("stop", ListEvent("Stop", null, [.. agents.Select(id => Task(id, "subagent")), Task("b1c1", "shell")]), t);
+        Assert.Equal("{\"shell\":1,\"subagent\":10}", TasksText());
+        t += 4 * 60;
+        foreach (var id in agents)
+        {
+            RunHook("busy", Notified(id, "failed", "Agent \"Tests\" failed: You've hit your limit (error type rate_limit)"), t);
+            RunHook("idle", Failure("rate_limit"), t += 2);
+        }
+        var lease = LeaseFile()!;
+        Assert.True(lease["bg"]!.GetValue<bool>());
+        Assert.Equal("{\"shell\":1}", lease["tasks"]!.ToJsonString());
+        Assert.Equal(t - 2 + 7200, lease["until"]!.GetValue<double>()); // 120 minutes from the last notification
+        Assert.Equal("1 command", Assert.Single(Leases.Read(LeasesDir)).Waiting);
+    }
+
+    [Fact]
+    public void A_published_artifacts_comment_watch_is_not_work_in_flight()
+    {
+        // 9, 11 and 14 Dec 2026: publishing an artifact leaves Claude Code watching it for comments for the rest of
+        // the session, a monitor fed by an MCP server. Each such session stayed "background" until the allowance
+        // ran out ("2 monitors still listed (last event SubagentStop 17:00)"), the watches renewed by the
+        // compactions' and recaps' SubagentStops.
+        static JsonObject Watch(string id)
+        {
+            var watch = Task(id, "monitor");
+            (watch["server"], watch["tool"]) = ("artifact-host", "publish_files");
+            return watch;
+        }
+        RunHook("busy", Event("UserPromptSubmit"));
+        Assert.Equal("cleared", RunHook("stop", ListEvent("Stop", null, Watch("m2w1")), Now + 300));
+        Assert.Null(LeaseFile());
+
+        // Beside real work the watches aren't counted, and when the work ends the session is done.
+        RunHook("stop", ListEvent("Stop", null, Watch("m2w1"), Watch("m2w2"), Task("b2c1", "shell")), Now + 600);
+        Assert.Equal("{\"shell\":1}", TasksText());
+        Assert.Equal("wrote", RunHook("substop", ListEvent("SubagentStop", "a2e1", Watch("m2w1"), Watch("m2w2")), Now + 900));
+        Assert.False(LeaseFile()!["bg"]!.GetValue<bool>());
+
+        // A monitor running a command of its own (the Monitor tool) still counts.
+        RunHook("stop", ListEvent("Stop", null, Task("m2t1", "monitor")), Now + 1200);
+        Assert.Equal("{\"monitor\":1}", TasksText());
+    }
+
+    [Fact]
+    public void A_background_command_agent_and_monitor_replayed_as_captured()
+    {
+        // 14 Dec 2026, a headless session: a background command, a background agent and a Monitor started in one
+        // turn, each notification starting a turn of its own. The agent's hand-back is an agent-message, not a
+        // task-notification; a monitor's own events carry no status and don't end it.
+        var t = Now;
+        RunHook("busy", Event("UserPromptSubmit"), t);
+        RunHook("busy", Event("SubagentStart", "a3a1"), t + 11);
+        RunHook("stop", ListEvent("Stop", null, Task("b3c1", "shell"), Task("a3a1", "subagent"), Task("m3t1", "monitor")), t + 14);
+        Assert.Equal("{\"monitor\":1,\"shell\":1,\"subagent\":1}", TasksText());
+        RunHook("substop", ListEvent("SubagentStop", "a3a1", Task("b3c1", "shell"), Task("a3a1", "subagent"), Task("m3t1", "monitor")), t + 15);
+        Assert.Equal("{\"monitor\":1,\"shell\":1}", TasksText());       // the stopping agent's own entry isn't counted
+        RunHook("busy", HandBack("a3a1"), t + 15);
+        RunHook("stop", ListEvent("Stop", null, Task("b3c1", "shell"), Task("m3t1", "monitor")), t + 18);
+        RunHook("busy", Notified("m3t1", null), t + 80);                // a monitor event
+        Assert.Equal("{\"monitor\":1,\"shell\":1}", TasksText());
+        RunHook("busy", Notified("m3t1", "completed", "Monitor \"ticks\" stream ended"), t + 150);
+        Assert.Equal("{\"shell\":1}", TasksText());
+        RunHook("stop", ListEvent("Stop", null, Task("b3c1", "shell")), t + 151);
+        RunHook("busy", Notified("b3c1", "completed"), t + 300);
+        Assert.False(LeaseFile()!["bg"]!.GetValue<bool>());             // the last of it reported finished
+        Assert.Equal("cleared", RunHook("stop", ListEvent("Stop", null), t + 304));
+        Assert.Null(LeaseFile());
+    }
+
+    [Fact]
+    public void A_hand_back_closes_background_work_when_its_turn_ends_in_an_api_error()
+    {
+        RunHook("stop", ListEvent("Stop", null, Task("a4a1", "subagent")));
+        RunHook("busy", HandBack("a4a1"), Now + 600);
+        var lease = LeaseFile()!;
+        Assert.False(lease["bg"]!.GetValue<bool>());
+        Assert.Equal(Now + 600 + 900, lease["until"]!.GetValue<double>());
+        Assert.Equal("cleared", RunHook("idle", Failure("server_error"), Now + 610));
+    }
+
+    [Fact]
+    public void Only_a_finished_notification_for_a_listed_task_takes_anything_off()
+    {
+        RunHook("stop", ListEvent("Stop", null, Task("a5a1", "subagent"), Task("b5c1", "shell")));
+        RunHook("busy", Notified("b5c9", "completed"), Now + 100);       // not one of this session's listed tasks
+        RunHook("busy", Notified("a5a1", "running"), Now + 200);         // not finished
+        var agentMessage = Event("UserPromptSubmit");
+        agentMessage["prompt"] = "<agent-message from=\"a5a1\">\nA question for you, not a report.\n</agent-message>";
+        RunHook("busy", agentMessage, Now + 300);
+        Assert.Equal("{\"shell\":1,\"subagent\":1}", TasksText());
+        foreach (var status in new[] { "killed", "stopped" })
+        {
+            RunHook("stop", ListEvent("Stop", null, Task("a5a1", "subagent"), Task("b5c1", "shell")), Now + 400);
+            RunHook("busy", Notified("a5a1", status), Now + 500);
+            Assert.Equal("{\"shell\":1}", TasksText());
+        }
+
+        // Two notifications in one prompt, and a resumed agent listed again by the next Stop.
+        var both = Notified("a5a1", "completed");
+        both["prompt"] = both["prompt"]!.GetValue<string>() + "\n" + Notified("b5c1", "failed")["prompt"]!.GetValue<string>();
+        RunHook("stop", ListEvent("Stop", null, Task("a5a1", "subagent"), Task("b5c1", "shell")), Now + 600);
+        RunHook("busy", both, Now + 700);
+        Assert.False(LeaseFile()!["bg"]!.GetValue<bool>());
+        RunHook("stop", ListEvent("Stop", null, Task("a5a1", "subagent")), Now + 800);
+        Assert.True(LeaseFile()!["bg"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public void A_lease_from_before_ids_were_kept_is_not_changed_by_a_notification()
+    {
+        Directory.CreateDirectory(LeasesDir);
+        File.WriteAllText(Path.Combine(LeasesDir, "s1.json"),
+            $"{{\"until\": {Py.Repr(Now + 600)}, \"bg\": true, \"pid\": 42, \"cwd\": null, \"event\": \"Stop\", \"at\": {Py.Repr(Now - 600)}, "
+            + $"\"agent\": \"claude-code\", \"tasks\": {{\"shell\": 1}}, \"bg_since\": {Py.Repr(Now - 600)}}}");
+        RunHook("busy", Notified("b6c1", "completed"), Now + 60);
+        var lease = LeaseFile()!;
+        Assert.True(lease["bg"]!.GetValue<bool>());
+        Assert.Equal("{\"shell\":1}", lease["tasks"]!.ToJsonString());
+        Assert.False(lease.ContainsKey("ids"));
+    }
+
+    [Fact]
+    public void Task_ids_are_kept_only_as_plain_short_names()
+    {
+        Assert.Equal("b8t42mfgi", Hook.SafeId("b8t42mfgi"));
+        Assert.Null(Hook.SafeId("x\"; rm -rf"));
+        Assert.Null(Hook.SafeId(new string('a', 65)));
+        Assert.Null(Hook.SafeId(""));
+        RunHook("stop", ListEvent("Stop", null, Task("..\\evil", "shell"), Task("b7c1", "shell")));
+        Assert.Equal("{\"b7c1\":\"shell\"}", LeaseFile()!["ids"]!.ToJsonString());
+        Assert.Equal("{\"shell\":2}", TasksText());                     // still counted, just not by id
+        Assert.Equal(["b7c1"], Hook.Finished(JsonValue.Create("<task-notification><task-id>b7c1</task-id><status>Completed</status></task-notification>")));
+        Assert.Empty(Hook.Finished(JsonValue.Create("<task-notification><task-id>b7c1</task-id><status>completed")));
+        Assert.Empty(Hook.Finished(null));
     }
 
     // ---- The real program, run as Claude Code runs it ----------------------------------------------------

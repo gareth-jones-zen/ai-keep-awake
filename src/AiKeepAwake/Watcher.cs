@@ -55,7 +55,8 @@ public sealed class WindowsSystem : ISystem
 ///
 /// It also says in the log, on a change only, what a session's background work is doing: "background: NAME waiting
 /// on 1 agent, 1 command (allowance to 19:28)" when a lease says background work is open (or lists something else),
-/// "background: NAME finished (Stop, nothing in flight)" when the hook has cleared it, and, when a background lease
+/// "background: NAME finished (Stop, nothing in flight)" when the hook has cleared it (or "(SubagentStop, ...)", or
+/// the prompt's event, when it closed the background work and left an ordinary lease), and, when a background lease
 /// runs out with work still listed, "... NAME's allowance ran out with 1 command still listed (last event ...)", on
 /// the "released" line if that's what released the request. The decision to hold doesn't read any of it.</summary>
 public sealed class Watcher
@@ -278,7 +279,11 @@ public sealed class Watcher
                 continue;   // there, but not readable this moment (being replaced): look again at the next check
             waiting.Remove(session);
             var closed = config.CheckPid && was.Pid is { } pid && !running(pid);
-            log(closed ? $"background: {was.Name} ended (the session closed)" : $"background: {was.Name} finished (Stop, nothing in flight)");
+            // Still there as an ordinary lease: a SubagentStop with nothing else in flight, or a task notification
+            // taking the last of the listed work off, closed it. Gone: a Stop with nothing in flight.
+            var by = all.FirstOrDefault(lease => lease.Session == session) is { Event: { Length: > 0 } hookEvent }
+                ? hookEvent : "Stop";
+            log(closed ? $"background: {was.Name} ended (the session closed)" : $"background: {was.Name} finished ({by}, nothing in flight)");
         }
         return ranOut;
     }

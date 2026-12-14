@@ -64,6 +64,25 @@ public class WatcherTests : Temp
     }
 
     [Fact]
+    public void Background_work_closed_with_the_lease_kept_says_which_event_closed_it()
+    {
+        Waiting("{\"shell\": 2}");
+        Step();
+        // A SubagentStop with nothing else in flight (or a notification taking the last task off) leaves an
+        // ordinary lease: still held while that lasts, and the background work is said to have finished.
+        File.WriteAllText(Path.Combine(LeasesDir, "s1.json"),
+            $"{{\"until\": {Py.Repr(Now + 960)}, \"bg\": false, \"pid\": 1, \"cwd\": \"C:\\\\work\\\\my-right-hand\", "
+            + $"\"event\": \"SubagentStop\", \"at\": {Py.Repr(Now + 60)}, \"agent\": \"claude-code\"}}");
+        Step(now: Now + 60);
+        Assert.True(system.Req.Held);
+        Assert.Equal("background: my-right-hand finished (SubagentStop, nothing in flight)", Background[^1]);
+        Step(now: Now + 961);
+        Assert.False(system.Req.Held);
+        Assert.Equal(2, Background.Count);
+        Assert.DoesNotContain(logged, line => line.Contains("allowance ran out"));
+    }
+
+    [Fact]
     public void An_allowance_running_out_with_work_still_listed_is_said_on_the_released_line()
     {
         Waiting("{\"shell\": 1}", until: Now + 100, lastEvent: "SubagentStart", at: Now - 7100);
